@@ -5,6 +5,8 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from functools import wraps
 from uuid import uuid4
+from datetime import datetime
+from sqlalchemy import event
 
 
 app = Flask(__name__)
@@ -33,6 +35,7 @@ class User(db.Model):
     password_hash = db.Column(db.String(255), nullable=False)
     role = db.Column(db.String(20), nullable=False)
     profile = db.relationship("Profile", back_populates="user", uselist=False, cascade="all, delete-orphan")
+    product_adjustments = db.relationship("ProductAdjustment", back_populates="user")
 
 
 class Profile(db.Model):
@@ -43,6 +46,27 @@ class Profile(db.Model):
     about = db.Column(db.Text)
     profile_pic = db.Column(db.String(255))
     user = db.relationship("User", back_populates="profile")
+
+
+class Products(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(200), nullable=False)
+    cat = db.Column(db.String(20), nullable=False)
+    price = db.Column(db.Numeric(10, 2), nullable=False)
+    quantity = db.Column(db.Integer, nullable=False)
+    product_adjustments = db.relationship("ProductAdjustment", back_populates="product")
+
+
+class ProductAdjustment(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    product_id = db.Column(db.Integer, db.ForeignKey("products.id", ondelete="SET NULL"), nullable=True)
+    old_quantity = db.Column(db.Integer)
+    new_quantity = db.Column(db.Integer)
+    reason = db.Column(db.String(500))
+    adjusted_by = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="SET NULL"), nullable=True)
+    date = db.Column(db.DateTime, default=datetime.utcnow)
+    product = db.relationship("Products", back_populates="product_adjustments")
+    user = db.relationship("User", back_populates="product_adjustments")
 
 
 @app.route("/signin")
