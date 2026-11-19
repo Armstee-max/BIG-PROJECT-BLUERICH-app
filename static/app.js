@@ -13,6 +13,8 @@ const I = {
     profile: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="10" r="3"/><path d="M6.5 18c1-2 3-3 5.5-3s4.5 1 5.5 3"/>',
     settings: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
     newadmin: '<circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-7 7-7s7 3 7 7M19 8v6M16 11h6"/>',
+    eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+    eyeoff: '<path d="M17.9 17.9A10.1 10.1 0 0 1 12 19c-6.5 0-10-7-10-7a18 18 0 0 1 5.1-5.9M9.9 5.2A9.7 9.7 0 0 1 12 5c6.5 0 10 7 10 7a18 18 0 0 1-2.2 3.2M1 1l22 22M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
     attendance: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4m-8 9 2 2 4-4"/>',
     sell: '<circle cx="9" cy="20" r="1.5"/><circle cx="18" cy="20" r="1.5"/><path d="M2 3h3l2.5 12H19l2-8H6"/>',
     handover: '<path d="M4 8h14l-3-3M20 16H6l3 3"/>',
@@ -26,6 +28,33 @@ const I = {
 I.inventory = I.stock = I.baked = I.products;
 
 const ic = k => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${I[k] || I.dashboard}</svg>`;
+
+/* Eye button: show/hide any password field */
+function addEyes(root = document) {
+    root.querySelectorAll('input[type="password"]').forEach(inp => {
+        if (inp.parentElement.classList.contains('pw')) return;
+
+        const wrap = document.createElement('span');
+        wrap.className = 'pw';
+        inp.before(wrap);
+        wrap.append(inp);
+
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'eye';
+        b.setAttribute('aria-label', 'Show password');
+        b.innerHTML = ic('eye');
+
+        b.onclick = () => {
+            const show = inp.type === 'password';
+            inp.type = show ? 'text' : 'password';
+            b.innerHTML = ic(show ? 'eyeoff' : 'eye');
+            b.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+        };
+
+        wrap.append(b);
+    });
+}
 
 addEventListener('load', () => setTimeout(() => {
     const l = document.getElementById('loader');
@@ -84,6 +113,7 @@ const hash = async s => [...new Uint8Array(
 const me = () => db.get('session', null);
 
 let USERS = [];
+let MP = {}; /* own profile from Flask (/api/profile), memory only */
 const P = document.body.dataset.page;
 
 
@@ -107,6 +137,8 @@ if (P === 'signin' || P === 'signup') {
             }
         })
         .catch(() => { });
+
+    addEyes();
 
     const form = document.querySelector('form');
 
@@ -167,18 +199,21 @@ function app(s) {
     const PR = () => db.get('products');
     const SA = () => db.get('sales');
     const EX = () => db.get('exp');
-    /* Extras Flask does not store yet (phone, address, about, pic, shift, excused date)
-       are kept per email under bl_profiles. Account data (name, email, role) is never saved here. */
-    const PF = () => db.get('profiles', {});
-    const setX = (email, o) => {
-        const p = PF();
-        p[email] = { ...p[email], ...o };
-        db.set('profiles', p);
-    };
+    /* Shift and excused date are not in Flask yet, so they live in memory only (lost on reload). */
+    const XT = {};
+    const setX = (email, o) => { XT[email] = { ...XT[email], ...o }; };
+
+    /* Accounts come from Flask. Your own phone, address, about and photo come from /api/profile. */
     const U = () => USERS.map(u => ({
         shift: 'Morning',
         excusedUntil: '',
-        ...PF()[u.email],
+        ...XT[u.email],
+        ...(u.email === s.email ? {
+            phone: MP.phone,
+            address: MP.address,
+            about: MP.about,
+            pic: MP.profile_pic
+        } : {}),
         ...u
     }));
 
@@ -478,15 +513,20 @@ function app(s) {
             const l = EX().filter(x =>
                 R === 'admin' || x.by === s.email
             ).reverse();
+            const rec = ['sales', 'cashier'].includes(R);
 
             return (
-                ['sales', 'cashier'].includes(R)
+                rec
                     ? panel(
                         'Record expense',
+                        `<p class="muted">Pick a product the admin registered, or leave it on "Not a product" and type what the expense was for.</p><br>` +
                         form(
                             'expense',
-                            inp('item', 'What was it for?') +
-                            inp('amount', 'Amount (₦)', 'number', 'min="1" step="0.01"'),
+                            `<label>Product<select name="pid"><option value="">Not a product</option>${opts(PR())}</select></label>` +
+                            `<label>What was it for? (if not a product)<input name="item" type="text"></label>` +
+                            `<label>Quantity (for a product)<input name="qty" type="number" min="1"></label>` +
+                            inp('amount', 'Amount (₦)', 'number', 'min="1" step="0.01"') +
+                            `<label class="chk"><input name="addstock" type="checkbox"> Also add this quantity to stock</label>`,
                             'Save expense'
                         )
                     )
@@ -495,8 +535,14 @@ function app(s) {
                 panel(
                     'Expenses',
                     tbl(
-                        ['Date', 'Item', 'Amount', 'By'],
-                        l.map(x => [x.date, esc(x.item), N(x.amount), esc(x.byName)])
+                        ['Date', 'Item', 'Type', 'Amount', 'By'],
+                        l.map(x => [
+                            x.date,
+                            esc(x.item) + (x.qty ? ' ×' + x.qty : ''),
+                            x.type || 'General',
+                            N(x.amount),
+                            esc(x.byName)
+                        ])
                     )
                 );
         },
@@ -638,15 +684,39 @@ function app(s) {
         },
 
         profile() {
-            const vw = R === 'admin' && arg
-                ? decodeURIComponent(arg)
-                : s.email;
+            /* Admin viewing someone else: arg is that account's id (#profile/<id>) */
+            const other = R === 'admin' && arg && arg !== String(s.id);
+            const self = !other;
+            const d = other ? VP[arg] : null;
+            const p = d && d.profile;
 
-            const self = vw === s.email;
-            const u = U().find(x => x.email === vw);
+            let u = self
+                ? U().find(x => x.email === s.email)
+                : U().find(x => String(x.id) === arg) ||
+                  (p ? { id: +arg, name: p.name, email: p.email, role: p.role, shift: 'Morning' } : null);
+
+            if (u && other && p) {
+                u = {
+                    ...u,
+                    name: p.name,
+                    email: p.email,
+                    role: p.role,
+                    phone: p.phone,
+                    address: p.address,
+                    about: p.about,
+                    pic: p.profile_pic
+                };
+            }
 
             if (!u) {
-                return panel('Profile', '<p class="muted">Account not found.</p>');
+                return panel(
+                    'Profile',
+                    `<p class="muted">${d && d.error
+                        ? esc(d.error)
+                        : other && (!d || d.loading)
+                            ? 'Loading profile…'
+                            : 'Account not found.'}</p>`
+                );
             }
 
             const track = ['sales', 'kitchen', 'cashier'].includes(u.role);
@@ -690,15 +760,18 @@ function app(s) {
                     `,
                     'Save profile'
                 )
-                : tbl(
-                    ['Phone', 'Address', 'About', 'Joined'],
-                    [[
-                        esc(u.phone || '—'),
-                        esc(u.address || '—'),
-                        esc(u.about || '—'),
-                        u.joined || '—'
-                    ]]
-                );
+                : d && d.error
+                    ? `<p class="muted">${esc(d.error)}</p>`
+                    : !p
+                        ? '<p class="muted">Loading profile…</p>'
+                        : tbl(
+                            ['Phone', 'Address', 'About'],
+                            [[
+                                esc(u.phone || '—'),
+                                esc(u.address || '—'),
+                                esc(u.about || '—')
+                            ]]
+                        );
 
             return panel('Profile', head) +
                 panel(self ? 'My information' : 'Information', info) +
@@ -769,7 +842,7 @@ function app(s) {
                                 ? m.length + ' · ' + N(sum(m))
                                 : '—',
                             `<div class="row">
-                                <a class="btn sm light" href="#profile/${encodeURIComponent(u.email)}">View</a>
+                                <a class="btn sm light" href="#profile/${encodeURIComponent(u.id)}">View</a>
                                 <button class="btn sm danger" data-act="delUser" data-id="${u.email}">Delete</button>
                             </div>`
                         ];
@@ -898,14 +971,31 @@ function app(s) {
         }
     };
 
-    const setU = o => {
-        const { name, ...rest } = o;
-        const me_ = USERS.find(x => x.email === s.email);
-        if (name && me_) me_.name = name;
-        setX(s.email, rest);
-    };
-
     let arg = '';
+
+    /* Profiles of other users, fetched by the admin from Flask. Memory only. */
+    const VP = {};
+
+    const loadUserProfile = async id => {
+        const c = VP[id];
+
+        if (c && (c.loading || Date.now() - c.at < 30000)) return;
+
+        VP[id] = { loading: true, at: Date.now() };
+
+        try {
+            const response = await fetch('/api/users/' + encodeURIComponent(id) + '/profile');
+            const data = await response.json().catch(() => ({}));
+
+            VP[id] = (response.ok && data.success)
+                ? { profile: data.profile, at: Date.now() }
+                : { error: data.message || 'Could not load this profile', at: Date.now() };
+        } catch (e) {
+            VP[id] = { error: 'Could not load this profile', at: Date.now() };
+        }
+
+        if (arg === String(id)) render();
+    };
     let cart = [];
 
     const items = x => x.items || [{
@@ -1002,13 +1092,39 @@ function app(s) {
         },
 
         expense(f) {
-            log('exp', {
-                ...by,
-                item: f.item,
-                amount: +f.amount
-            });
+            const amount = +f.amount;
 
-            return 'Expense saved';
+            if (!(amount > 0)) throw Error('Enter the amount');
+
+            let rec = { ...by, amount };
+
+            if (f.pid) {
+                const [l, p] = prod(f.pid);
+                const q = Math.floor(+f.qty);
+
+                if (!(q >= 1)) throw Error('Enter the quantity of this product');
+
+                rec = { ...rec, item: p.name, type: 'Product', pid: p.id, qty: q };
+
+                if (f.addstock) {
+                    p.qty += q;
+                    db.set('products', l);
+                    log('adds', { ...by, pid: p.id, qty: q });
+                    note('admin', s.name + ' recorded ' + q + ' × ' + p.name + ' as an expense (' + N(amount) + ') and added it to stock');
+                }
+            } else {
+                const item = (f.item || '').trim();
+
+                if (!item) throw Error('Pick a product or say what the expense was for');
+
+                rec = { ...rec, item, type: 'General' };
+            }
+
+            log('exp', rec);
+
+            return f.pid && f.addstock
+                ? 'Expense saved and stock updated'
+                : 'Expense saved';
         },
 
         addStock(f) {
@@ -1108,21 +1224,38 @@ function app(s) {
             return data.message
         },
 
-        profile(f) {
+        async profile(f) {
             const name = f.name.trim();
 
             if (!name) throw Error('Name is required');
 
-            setU({
+            const body = {
                 name,
                 phone: f.phone.trim(),
                 address: f.address.trim(),
                 about: f.about.trim()
+            };
+
+            const response = await fetch('/api/profile/update', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
             });
+
+            const data = await response.json().catch(() => ({}));
+
+            if (!response.ok || !data.success) {
+                throw Error(data.message || 'Could not save profile');
+            }
+
+            Object.assign(MP, body);
+
+            const me_ = USERS.find(x => x.email === s.email);
+            if (me_) me_.name = name;
 
             s.name = by.byName = name;
 
-            return 'Profile saved';
+            return data.message || 'Profile saved';
         },
 
         hand(f) {
@@ -1229,9 +1362,20 @@ function app(s) {
             return data.message;
         },
 
-        rmpic() {
-            setU({ pic: '' });
-            return 'Photo removed';
+        async rmpic() {
+            const response = await fetch('/api/profile/remove-picture', {
+                method: 'POST'
+            });
+
+            const data = await response.json().catch(() => ({}));
+
+            if (!response.ok || !data.success) {
+                throw Error(data.message || 'Could not remove photo');
+            }
+
+            MP.profile_pic = null;
+
+            return data.message || 'Photo removed';
         },
 
         readall() {
@@ -1478,6 +1622,11 @@ function app(s) {
             esc(s.name) + ' · ' + R;
 
         el.innerHTML = V[v]();
+        addEyes(el);
+
+        if (v === 'profile' && R === 'admin' && arg && arg !== String(s.id)) {
+            loadUserProfile(arg);
+        }
 
         if (anim) {
             el.classList.remove('fade');
@@ -1573,26 +1722,37 @@ function app(s) {
         img.onload = () => {
             const c = document.createElement('canvas');
             const z = Math.min(img.width, img.height);
-            const x = c.getContext('2d');
 
-            c.width = c.height = 200;
+            c.width = c.height = 400;
 
-            x.drawImage(
-                img,
-                (img.width - z) / 2,
-                (img.height - z) / 2,
-                z,
-                z,
-                0,
-                0,
-                200,
-                200
+            c.getContext('2d').drawImage(
+                img, (img.width - z) / 2, (img.height - z) / 2, z, z, 0, 0, 400, 400
             );
 
-            setU({ pic: c.toDataURL('image/jpeg', .8) });
+            c.toBlob(async blob => {
+                try {
+                    const fd = new FormData();
+                    fd.append('profile_pic', blob, 'profile.jpg');
 
-            toast('Photo updated');
-            render();
+                    const response = await fetch('/api/profile/upload-picture', {
+                        method: 'POST',
+                        body: fd
+                    });
+
+                    const data = await response.json().catch(() => ({}));
+
+                    if (!response.ok || !data.success) {
+                        throw Error(data.message || 'Could not upload photo');
+                    }
+
+                    MP.profile_pic = '/uploads/' + data.profile_pic;
+
+                    toast(data.message || 'Photo updated');
+                    render();
+                } catch (x) {
+                    toast(x.message);
+                }
+            }, 'image/jpeg', 0.85);
         };
 
         img.onerror = () => toast('Could not read that image');
@@ -1656,17 +1816,26 @@ if (P !== 'signin' && P !== 'signup') {
             }
 
             localStorage.removeItem('bl_users');
+            localStorage.removeItem('bl_profiles');
 
             USERS = [user];
 
 
-            fetch('/api/users')
+            const loadProfile = fetch('/api/profile')
+                .then(r => (r.ok ? r.json() : null))
+                .then(d => {
+                    if (d && d.profile) MP = d.profile;
+                })
+                .catch(() => { });
+
+            const loadUsers = fetch('/api/users')
                 .then(r => (r.ok ? r.json() : null))
                 .then(d => {
                     if (d && Array.isArray(d.users)) USERS = d.users;
                 })
-                .catch(() => { })
-                .finally(() => app(user));
+                .catch(() => { });
+
+            Promise.all([loadProfile, loadUsers]).finally(() => app(user));
 
             return;
 

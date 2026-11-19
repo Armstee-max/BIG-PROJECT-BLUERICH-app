@@ -1057,3 +1057,10 @@ html[data-theme] .icon-btn.active:hover {
     background: var(--blue);
     color: #0a0a0a
 }
+.pw{position:relative;display:block}
+.pw input{width:100%;padding-right:44px}
+.eye{position:absolute;right:6px;top:50%;transform:translateY(-50%);background:transparent;border:0;color:var(--muted);cursor:pointer;padding:6px;border-radius:8px;display:grid;place-items:center;transition:color .15s,background .15s}
+.eye svg{width:20px;height:20px}
+.eye:hover{color:var(--ink);background:var(--hover)}
+
+label.chk{display:flex;align-items:center;gap:8px;color:var(--text);font-size:.9rem}label.chk input{width:auto}

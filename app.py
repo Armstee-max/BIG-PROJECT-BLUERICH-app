@@ -275,6 +275,35 @@ def remove_profile_picture():
     })
 
 
+@app.route("/api/users/<int:user_id>/profile")
+@login_required("admin")
+def view_user_profile(user_id):
+    user = db.session.get(User, user_id)
+    if user is None:
+        return jsonify({
+            "success": False,
+            "message": "User doesn't exist!"
+        }), 404
+
+    profile = user.profile
+
+    return jsonify({
+        "success": True,
+        "profile": {
+            "name": user.name,
+            "email": user.email,
+            "role": user.role,
+            "phone": profile.phone,
+            "address": profile.address,
+            "about": profile.about,
+            "profile_pic": (
+                url_for("get_profile_picture", filename=profile.profile_pic)
+                if profile.profile_pic else None
+            )     
+        }
+    })
+
+
 @app.route("/api/logout", methods=["POST"])
 def api_logout():
     session.clear()
