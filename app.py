@@ -5,8 +5,9 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from functools import wraps
 from uuid import uuid4
-from datetime import datetime
+from datetime import datetime, timezone 
 from sqlalchemy import event
+from decimal import Decimal, InvalidOperation
 
 
 app = Flask(__name__)
@@ -35,7 +36,7 @@ class User(db.Model):
     password_hash = db.Column(db.String(255), nullable=False)
     role = db.Column(db.String(20), nullable=False)
     profile = db.relationship("Profile", back_populates="user", uselist=False, cascade="all, delete-orphan")
-    product_adjustments = db.relationship("ProductAdjustment", back_populates="user")
+    stock_movements = db.relationship("StockMovements", back_populates="user")
 
 
 class Profile(db.Model):
@@ -54,19 +55,45 @@ class Products(db.Model):
     cat = db.Column(db.String(20), nullable=False)
     price = db.Column(db.Numeric(10, 2), nullable=False)
     quantity = db.Column(db.Integer, nullable=False)
-    product_adjustments = db.relationship("ProductAdjustment", back_populates="product")
+    stock_movements = db.relationship("StockMovements", back_populates="product")
+    sale_items = db.relationship("SaleItem", back_populates="product")
 
 
-class ProductAdjustment(db.Model):
+class StockMovements(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     product_id = db.Column(db.Integer, db.ForeignKey("products.id", ondelete="SET NULL"), nullable=True)
-    old_quantity = db.Column(db.Integer)
-    new_quantity = db.Column(db.Integer)
-    reason = db.Column(db.String(500))
-    adjusted_by = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="SET NULL"), nullable=True)
-    date = db.Column(db.DateTime, default=datetime.utcnow)
-    product = db.relationship("Products", back_populates="product_adjustments")
-    user = db.relationship("User", back_populates="product_adjustments")
+    old_quantity = db.Column(db.Integer, nullable=False)
+    new_quantity = db.Column(db.Integer, nullable=False)
+    reason = db.Column(db.String(500), nullable=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="SET NULL"), nullable=True)
+    date = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    product = db.relationship("Products", back_populates="stock_movements")
+    user = db.relationship("User", back_populates="stock_movements")
+    movement_type = db.Column(db.String(20), nullable=False)
+    product_name = db.Column(db.String(200), nullable=False)
+    user_name = db.Column(db.String(100), nullable=False)
+
+
+class Sale(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    seller_id = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="SET NULL"), nullable=True)
+    seller_name = db.Column(db.String(100), nullabe=False)
+    total_amount = db.Column(db.Numeric(10, 2), nullable=False)
+    payment_method = db.Column(db.String(30), nullable=False)
+    date = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    items = db.relationship("SaleItem", back_populates="sale", cascade="all, delete-orphan")
+
+
+class SaleItem(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    sale_id = db.Column(db.Integer, db.ForeignKey("sale.id", ondelete="CASCADE"), nullable=False)
+    product_id = db.Column(db.Integer, db.ForeignKey("products.id", ondelete="SET NULL"), nullable=True)
+    product_name = db.Column(db.String(200), nullable=False)
+    unit_price = db.Column(db.Numeric(10, 2), nullable=False)
+    quantity = db.Column(db.Integer, nullable=False)
+    subtotal = db.Column(db.Numeric(10, 2), nullable=False)
+    sale = db.relationship("Sale", back_populates="items")
+    product = db.relationship("Products", back_populates="sale_items")
 
 
 @app.route("/signin")
@@ -326,6 +353,333 @@ def view_user_profile(user_id):
             )     
         }
     })
+
+@app.route("/api/products/add-stock", methods=["POST"])
+@login_required("admin")
+def add_stock():
+    data = request.get_json(silent=True) or {}
+    product_id = data.get("product_id", "")
+    raw_quantity = data.get("quantity", "")
+    if not product_id or raw_quantity == "":
+        return jsonify({
+            "success": False,
+            "message": "Fields cannot be empty!"
+        }), 400
+
+    if isinstance(raw_quantity, bool):
+        return jsonify({
+            "success": False,
+            "message": "Quantity must be a whole number!"
+        }), 400
+
+    if isinstance(raw_quantity, float) and not raw_quantity.is_integer():
+        return jsonify({
+            "success": False,
+            "message": "Quantity must be a whole number!"
+        }), 400
+
+    try:
+        quantity = int(raw_quantity)
+    except (ValueError, TypeError):
+        return jsonify({
+            "success": False,
+            "message": "Quantity must be a whole number!"
+        }), 400
+
+    if quantity <= 0:
+        return jsonify({
+            "success": False,
+            "message": "Quantity must be greater than zero!"
+        }), 400
+
+    product = db.session.get(Products, product_id)
+    if not product:
+        return jsonify({
+            "success": False,
+            "message": "Product not found!"
+        }), 404
+
+    old_quantity = product.quantity
+    new_quantity = old_quantity + quantity
+    product.quantity = new_quantity
+
+    current_user = db.session.get(User, session["user_id"])
+    if not current_user:
+        return jsonify({
+            "success": False,
+            "message": "User session invalid"
+        }), 401
+
+    movement = StockMovements(
+        product_id = product.id,
+        old_quantity = old_quantity,
+        new_quantity = new_quantity,
+        movement_type = "addition",
+        product_name = product.name,
+        user_id = current_user.id,
+        user_name = current_user.name
+    )     
+    
+    db.session.add(movement)
+    db.session.commit()
+
+    return jsonify({
+        "success": True,
+        "message": "Stock added succesfully!",
+        "new_quantity": product.quantity
+    }), 200
+
+
+@app.route("/api/products/correct-stock", methods=["POST"])
+@login_required("admin")
+def correct_stock():
+    data = request.get_json(silent=True) or {}
+    product_id = data.get("product_id", "")
+    raw_quantity = data.get("new_quantity", "")
+    reason = data.get("reason", "")
+    if not isinstance(reason, str):
+        reason = ""
+    reason = reason.strip()
+
+    if not product_id or raw_quantity == "" or not reason:
+        return jsonify({
+            "success": False,
+            "message": "All fields are required!"
+        }), 400
+
+    if isinstance(raw_quantity, bool):
+        return jsonify({
+            "success": False,
+            "message": "Quantity must be a whole number!"
+        }), 400
+
+    if isinstance(raw_quantity, float) and not raw_quantity.is_integer():
+        return jsonify({
+            "success": False,
+            "message": "Quantity must be a whole number!"
+        }), 400
+
+    try:
+        quantity = int(raw_quantity)
+    except (TypeError, ValueError):
+        return jsonify({
+            "success": False,
+            "message": "Quantity must be a whole number!"
+        }), 400
+    
+    if quantity < 0:
+        return jsonify({
+            "success": False,
+            "message": "Quantity cannot be negative!"
+        }), 400
+
+    product = db.session.get(Products, product_id)
+    if not product:
+        return jsonify({
+            "success": False,
+            "message": "Product not found!"
+        }), 404
+
+    old_quantity = product.quantity
+    new_quantity = quantity
+    product.quantity = new_quantity
+
+    current_user = db.session.get(User, session["user_id"])
+    if not current_user:
+        return jsonify({
+            "success": False,
+            "message": "User session invalid!"
+        }), 401
+
+    movement = StockMovements(
+        product_id = product.id,
+        old_quantity = old_quantity,
+        new_quantity = new_quantity,
+        reason = reason,
+        movement_type = "correction",
+        product_name = product.name,
+        user_id = current_user.id,
+        user_name = current_user.name
+    )
+
+    db.session.add(movement)
+    db.session.commit()
+
+    return jsonify({
+        "success": True,
+        "message": "Stock corrected!",
+        "new_quantity": product.quantity
+    }), 200
+
+
+@app.route("/api/products/stock-history", methods=["GET"])
+@login_required("admin")
+def stock_history():
+    history = StockMovements.query.order_by(StockMovements.date.desc()).all()
+    history_data = []
+
+    for movement in history:
+        history_data.append({
+            "product_name": movement.product_name,
+            "old_quantity": movement.old_quantity,
+            "new_quantity": movement.new_quantity,
+            "movement_type": movement.movement_type,
+            "reason": movement.reason,
+            "user_name": movement.user_name,
+            "date": movement.date.isoformat()
+        })
+
+    return jsonify({
+        "success": True,
+        "history": history_data
+    }), 200
+
+
+@app.route("/api/products/add", methods=["POST"])
+@login_required("admin")
+def add_product():
+    data = request.get_json(silent=True) or {}
+
+    name = data.get("name", "").strip()
+    cat = data.get("cat", "")
+    raw_price = data.get("price", "")
+    raw_quantity = data.get("quantity", "")
+    if not name or not cat or raw_price == "" or raw_quantity == "":
+        return jsonify({
+            "success": False,
+            "message": "All fields are required!"
+        }), 400
+
+    if cat not in ("Kitchen", "Bakery", "Drinks"):
+        return jsonify({
+            "success": False,
+            "message": "Invalid product category!"
+        }), 400
+
+    try:
+        price = Decimal(raw_price)
+    except (TypeError, ValueError, InvalidOperation):
+        return jsonify({
+            "success": False,
+            "message": "Invalid price input!"
+        }), 400
+
+    if not price.is_finite():
+        return jsonify({
+            "success": False,
+            "message": "Invalid price input!"
+        }), 400
+
+    if price <= 0:
+        return jsonify({
+            "success": False,
+            "message": "Price must be greater than zero!"
+        }), 400
+
+    if isinstance(raw_quantity, bool):
+        return jsonify({
+            "success": False,
+            "message": "Quantity must be a whole number!"
+        }), 400
+
+    if isinstance(raw_quantity, float) and not raw_quantity.is_integer():
+        return jsonify({
+            "success": False,
+            "message": "Quantity must be a whole number!"
+        }), 400
+
+    try:
+        quantity = int(raw_quantity)
+    except (TypeError, ValueError):
+        return jsonify({
+            "success": False,
+            "message": "Quantity must be a whole number!"
+        }), 400
+
+    if quantity < 0:
+        return jsonify({
+            "success": False,
+            "message": "Quantity cannot be negative!"
+        }), 400
+
+    current_user = db.session.get(User, session["user_id"])
+    if not current_user:
+        return jsonify({
+            "success": False,
+            "message": "User session is invalid!"
+        }), 401
+
+    product = Products(
+        name = name,
+        cat = cat,
+        price = price,
+        quantity = quantity
+    )
+
+    db.session.add(product)
+    db.session.flush()
+
+    if quantity > 0:
+        movement = StockMovements(
+            product_id = product.id,
+            old_quantity = 0,
+            new_quantity = quantity,
+            movement_type = "addition",
+            reason = "Initial stock",
+            product_name = product.name,
+            user_id = current_user.id,
+            user_name = current_user.name
+        )
+        db.session.add(movement)
+
+    db.session.commit()
+
+    return jsonify({
+        "success": True,
+        "message": "Product added successfully!",
+        "product": {
+            "id": product.id,
+            "name": product.name,
+            "cat": product.cat,
+            "price": str(product.price),
+            "quantity": product.quantity
+        }
+    }), 201
+
+
+@app.route("/api/products", methods=["GET"])
+@login_required("admin", "manager", "cashier", "sales", "kitchen", "bakery")
+def get_products():
+    current_user = db.session.get(User, session["user_id"])
+    if not current_user:
+        return jsonify({
+            "success": False,
+            "message": "Invalid user session!"
+        }), 401
+
+    if current_user.role == "kitchen":
+        products = Products.query.filter_by(cat="Kitchen").all()
+    elif current_user.role == "bakery":
+        products = Products.query.filter_by(cat="Bakery").all()
+    else:
+        products = Products.query.all()
+
+    products_data = []
+
+    for product in products:
+        products_data.append({
+            "id": product.id,
+            "name": product.name,
+            "cat": product.cat,
+            "price": str(product.price),
+            "quantity": product.quantity
+        })
+
+    return jsonify({
+        "success": True,
+        "products": products_data
+    }), 200
+    
 
 
 @app.route("/api/logout", methods=["POST"])
@@ -590,7 +944,16 @@ def bakery_dashboard():
 
 if __name__ == "__main__":
     with app.app_context():
+        @event.listens_for(db.engine, "connect")
+        def enable_foreign_keys(dbapi_connection, connection_record):
+            dbapi_connection.execute("PRAGMA foreign_keys=ON")
+
+        with db.engine.connect() as connection:
+            result = connection.exec_driver_sql("PRAGMA foreign_keys")
+            print(f"Foreign Keys: {result.scalar()}")
+
         db.create_all()
+        print(db.inspect(db.engine).get_foreign_keys("product_adjustment"))
 
     app.run(debug=True)
 
