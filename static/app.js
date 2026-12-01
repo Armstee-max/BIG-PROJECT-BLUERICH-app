@@ -15,6 +15,7 @@ const I = {
     newadmin: '<circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-7 7-7s7 3 7 7M19 8v6M16 11h6"/>',
     eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
     eyeoff: '<path d="M17.9 17.9A10.1 10.1 0 0 1 12 19c-6.5 0-10-7-10-7a18 18 0 0 1 5.1-5.9M9.9 5.2A9.7 9.7 0 0 1 12 5c6.5 0 10 7 10 7a18 18 0 0 1-2.2 3.2M1 1l22 22M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
+    chevron: '<path d="m6 9 6 6 6-6"/>',
     attendance: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4m-8 9 2 2 4-4"/>',
     sell: '<circle cx="9" cy="20" r="1.5"/><circle cx="18" cy="20" r="1.5"/><path d="M2 3h3l2.5 12H19l2-8H6"/>',
     handover: '<path d="M4 8h14l-3-3M20 16H6l3 3"/>',
@@ -56,6 +57,167 @@ function addEyes(root = document) {
     });
 }
 
+/* Styled dropdowns: the real <select> stays hidden so forms and change events work as before */
+function closeAllDd() {
+    document.querySelectorAll('.dd.open').forEach(d => d._close && d._close());
+}
+
+document.addEventListener('click', e => { if (!e.target.closest('.dd, .dd-menu')) closeAllDd(); });
+/* On scroll or resize (phones fire resize when the address bar hides) keep the open menu under its button instead of closing it */
+const repositionDd = e => {
+    if (e && e.target && e.target.closest && e.target.closest('.dd-menu')) return;
+
+    document.querySelectorAll('.dd.open').forEach(d => {
+        const r = d.firstElementChild.getBoundingClientRect();
+
+        if (r.bottom < 0 || r.top > innerHeight) d._close();
+        else d._place();
+    });
+};
+
+addEventListener('resize', repositionDd);
+addEventListener('scroll', repositionDd, true);
+
+function addSelects(root = document) {
+    /* Menus live on <body>, so clear any left over from a page that was just redrawn */
+    document.querySelectorAll('body > .dd-menu').forEach(m => m.remove());
+
+    root.querySelectorAll('select:not([data-dd])').forEach(sel => {
+        if (sel.multiple) return;
+
+        sel.dataset.dd = '1';
+
+        const wrap = document.createElement('div');
+        wrap.className = 'dd';
+        sel.before(wrap);
+        wrap.append(sel);
+        sel.classList.add('dd-native');
+        sel.tabIndex = -1;
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'dd-btn';
+        btn.setAttribute('aria-haspopup', 'listbox');
+        btn.setAttribute('aria-expanded', 'false');
+
+        const menu = document.createElement('ul');
+        menu.className = 'dd-menu';
+        menu.setAttribute('role', 'listbox');
+        menu.hidden = true;
+
+        /* The button comes BEFORE the real select, so clicking a <label> opens the styled menu, never the native list */
+        wrap.prepend(btn);
+
+        let hv = 0;
+
+        const label = () => {
+            const o = sel.options[sel.selectedIndex];
+            btn.innerHTML = '<span>' + (o ? esc(o.text) : 'Select…') + '</span>' + ic('chevron');
+        };
+
+        const mark = () => {
+            [...menu.children].forEach((li, i) => li.classList.toggle('hv', i === hv));
+            if (menu.children[hv]) menu.children[hv].scrollIntoView({ block: 'nearest' });
+        };
+
+        const place = () => {
+            const r = btn.getBoundingClientRect();
+            const h = Math.min(menu.scrollHeight, 260);
+            const below = innerHeight - r.bottom;
+
+            menu.style.minWidth = r.width + 'px';
+            menu.style.left = Math.max(8, Math.min(r.left, innerWidth - Math.max(menu.offsetWidth, r.width) - 8)) + 'px';
+
+            if (below < h + 12 && r.top > below) {
+                menu.style.top = '';
+                menu.style.bottom = (innerHeight - r.top + 6) + 'px';
+            } else {
+                menu.style.bottom = '';
+                menu.style.top = (r.bottom + 6) + 'px';
+            }
+        };
+
+        const close = () => {
+            menu.hidden = true;
+            menu.remove();
+            wrap.classList.remove('open');
+            btn.setAttribute('aria-expanded', 'false');
+        };
+
+        const open = () => {
+            closeAllDd();
+
+            menu.innerHTML = sel.options.length
+                ? [...sel.options].map((o, i) =>
+                    `<li role="option" data-i="${i}" class="${i === sel.selectedIndex ? 'on' : ''}">${esc(o.text)}</li>`
+                ).join('')
+                : '<li class="none">No options available</li>';
+
+            hv = Math.max(0, sel.selectedIndex);
+            document.body.append(menu);
+            menu.hidden = false;
+            place();
+            wrap.classList.add('open');
+            btn.setAttribute('aria-expanded', 'true');
+            mark();
+        };
+
+        const choose = i => {
+            if (sel.options[i]) {
+                sel.selectedIndex = i;
+                label();
+                sel.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+
+            close();
+            btn.focus();
+        };
+
+        wrap._close = close;
+        wrap._place = place;
+
+        btn.onclick = () => (menu.hidden ? open() : close());
+
+        btn.onkeydown = e => {
+            const n = sel.options.length;
+
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+
+                if (!n) return;
+
+                if (menu.hidden) return open();
+
+                hv = (hv + (e.key === 'ArrowDown' ? 1 : -1) + n) % n;
+                mark();
+            } else if (e.key === 'Escape') {
+                close();
+            } else if ((e.key === 'Enter' || e.key === ' ') && !menu.hidden) {
+                e.preventDefault();
+                choose(hv);
+            }
+        };
+
+        menu.onclick = e => {
+            const li = e.target.closest('li');
+            if (li) choose(+li.dataset.i);
+        };
+
+        menu.onmouseover = e => {
+            const li = e.target.closest('li');
+
+            if (li) {
+                hv = +li.dataset.i;
+                mark();
+            }
+        };
+
+        sel.addEventListener('focus', () => btn.focus());
+
+        label();
+    });
+}
+
 addEventListener('load', () => setTimeout(() => {
     const l = document.getElementById('loader');
     if (l) {
@@ -82,7 +244,11 @@ const N = v => '₦' + (+v || 0).toLocaleString(undefined, {
     maximumFractionDigits: 2
 });
 
-const day = () => new Date().toISOString().slice(0, 10);
+const pad2 = n => String(n).padStart(2, '0');
+const ymd = d => d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+const day = () => ymd(new Date());
+/* Flask sends UTC times without a zone sometimes, so treat them as UTC */
+const parseIso = v => new Date(/[zZ]$|[+-]\d\d:?\d\d$/.test(v) ? v : v + 'Z');
 const tm = () => new Date().toLocaleTimeString();
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
 
@@ -113,6 +279,47 @@ const hash = async s => [...new Uint8Array(
 const me = () => db.get('session', null);
 
 let USERS = [];
+
+/* Products, sales and stock history come from Flask and live in memory only. */
+let PRODS = [];
+let SALES = [];
+let HIST = [];
+
+const api = async (url, opts) => {
+    const r = await fetch(url, opts);
+    const d = await r.json().catch(() => null);
+
+    if (!d) throw Error('You are not allowed to do that');
+    if (!r.ok || d.success === false) throw Error(d.message || 'Request failed');
+
+    return d;
+};
+
+const post = (url, body) => api(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+});
+
+const normP = p => ({ id: p.id, name: p.name, cat: p.cat, price: +p.price, qty: p.quantity });
+
+const normS = x => {
+    const d = parseIso(x.date);
+
+    return {
+        id: x.sale_id,
+        no: 'R' + String(x.sale_id).padStart(4, '0'),
+        byName: x.seller_name,
+        total: +x.total_amount,
+        pay: x.payment_method,
+        date: ymd(d),
+        time: d.toLocaleTimeString()
+    };
+};
+
+const loadProducts = async () => { PRODS = (await api('/api/products')).products.map(normP); };
+const loadSales = async () => { SALES = (await api('/api/sales')).sales.map(normS).sort((a, b) => a.id - b.id); };
+const loadHistory = async () => { HIST = (await api('/api/products/stock-history')).history; };
 let MP = {}; /* own profile from Flask (/api/profile), memory only */
 const P = document.body.dataset.page;
 
@@ -139,6 +346,7 @@ if (P === 'signin' || P === 'signup') {
         .catch(() => { });
 
     addEyes();
+    addSelects();
 
     const form = document.querySelector('form');
 
@@ -189,21 +397,16 @@ if (P === 'signin' || P === 'signup') {
 }
 
 
-/* ---------------------------------
-   DASHBOARD APPLICATION
----------------------------------- */
-
 function app(s) {
 
     const R = s.role;
-    const PR = () => db.get('products');
-    const SA = () => db.get('sales');
+    const PR = () => PRODS;
+    const SA = () => SALES;
     const EX = () => db.get('exp');
     /* Shift and excused date are not in Flask yet, so they live in memory only (lost on reload). */
     const XT = {};
     const setX = (email, o) => { XT[email] = { ...XT[email], ...o }; };
 
-    /* Accounts come from Flask. Your own phone, address, about and photo come from /api/profile. */
     const U = () => USERS.map(u => ({
         shift: 'Morning',
         excusedUntil: '',
@@ -226,7 +429,7 @@ function app(s) {
     const NAV = {
         admin: ['dashboard', 'products', 'staff', 'sales', 'expenses', 'verify', 'reports', 'accounts', 'newadmin', 'notifications', 'settings', 'profile'],
         manager: ['dashboard', 'inventory', 'verify', 'sales', 'notifications', 'profile'],
-        sales: ['dashboard', 'sell', 'expenses', 'attendance', 'handover', 'notifications', 'profile'],
+        sales: ['dashboard', 'sell', 'attendance', 'handover', 'notifications', 'profile'],
         kitchen: ['dashboard', 'stock', 'attendance', 'handover', 'notifications', 'profile'],
         bakery: ['dashboard', 'baked', 'notifications', 'profile'],
         cashier: ['dashboard', 'sell', 'sales', 'expenses', 'attendance', 'handover', 'notifications', 'profile']
@@ -279,7 +482,7 @@ function app(s) {
         'My Sales Today': 'sales',
         'My Orders': 'sell',
         'Products': 'products',
-        'Added Today': 'stock'
+        'Items in Stock': 'stock'
     };
 
     const card = (a, b) => `
@@ -319,7 +522,7 @@ function app(s) {
 
         dashboard() {
             const sl = SA().filter(x => x.date === day());
-            const my = sl.filter(x => x.by === s.email);
+            const my = sl.filter(x => x.byName === s.name);
             const low = own().filter(p => p.qty <= 5);
             const pend = db.get('verifs').filter(v => v.status === 'Discrepancy').length;
 
@@ -346,9 +549,7 @@ function app(s) {
                         : [
                             card('Products', own().length),
                             card('Low Stock', low.length),
-                            card('Added Today', db.get('adds').filter(a =>
-                                a.date === day() && a.by === s.email
-                            ).length)
+                            card('Items in Stock', own().reduce((t, p) => t + p.qty, 0))
                         ];
 
             return `<section class="grid">${c.join('')}</section>` +
@@ -423,51 +624,85 @@ function app(s) {
             );
         },
 
-        sales: () => panel(
-            'Sales records',
-            tbl(
-                ['Date', 'Time', 'Receipt', 'Items', 'Total', 'Sold by'].concat(rc ? [''] : []),
-                SA().slice().reverse().map(x =>
-                    [x.date, x.time, x.no || '—', list(x), N(x.total), esc(x.byName)]
-                        .concat(rc ? [
-                            x.id ? `<a class="btn sm light" href="#receipt/${x.id}">Receipt</a>` : '—'
-                        ] : [])
-                )
-            )
-        ),
+        sales() {
+            const all = SA().slice().reverse();
+            const pages = Math.max(1, Math.ceil(all.length / pageSize));
+
+            if (salesPage > pages) salesPage = pages;
+            if (salesPage < 1) salesPage = 1;
+
+            const rows = all.slice((salesPage - 1) * pageSize, salesPage * pageSize);
+
+            return panel(
+                'Sales records',
+                tbl(
+                    ['Date', 'Time', 'Receipt', 'Payment', 'Total', 'Sold by'].concat(rc ? [''] : []),
+                    rows.map(x =>
+                        [x.date, x.time, x.no, esc(x.pay), N(x.total), esc(x.byName)]
+                            .concat(rc ? [
+                                `<a class="btn sm light" href="#receipt/${x.id}">Receipt</a>`
+                            ] : [])
+                    )
+                ) +
+                pager(all.length, pages)
+            );
+        },
 
         receipt() {
-            const x = SA().find(i => i.id === arg);
+            const c = RC[arg];
+            const back = `<div class="rcpt-bar"><a class="btn sm light" href="#sales">Back to sales</a>${c && c.data ? '<button class="btn sm" data-act="print">Print receipt</button>' : ''}</div>`;
 
-            if (!x) {
-                return panel('Receipt', '<p class="muted">Sale not found.</p>');
-            }
+            if (!c || c.loading) return back + panel('Receipt', '<p class="muted">Loading receipt…</p>');
+            if (c.error) return back + panel('Receipt', `<p class="muted">${esc(c.error)}</p>`);
 
-            return `
-                <div class="rcpt-bar">
-                    <a class="btn sm light" href="#sales">Back to sales</a>
-                    <button class="btn sm" data-act="print">Print receipt</button>
-                </div>
-                <section class="panel receipt">
-                    <h2>BLUERICH</h2>
-                    <p class="muted">Receipt ${x.no || x.id}</p>
-                    <p class="muted">${x.date} · ${x.time}</p>
-                    <p class="muted">Served by ${esc(x.byName)}</p>
-            ` +
-                tbl(
-                    ['Item', 'Qty', 'Price', 'Total'],
-                    items(x).map(i => [esc(i.name), i.qty, N(i.price), N(i.total)])
-                ) +
-                `
-                    <p class="grand">Total: ${N(x.total)}</p>
-                    <p class="muted c">Software By: DGW</p>
-                    <p class="muted c">Thank you for your purchase</p>
-                </section>`;
+            const r = c.data;
+            const d = parseIso(r.date);
+            const no = 'R' + String(r.sale_id).padStart(4, '0');
+            const dd = pad2(d.getDate()) + '/' + pad2(d.getMonth() + 1) + '/' + d.getFullYear();
+            const tt = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+            const fmt = v => (+v || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+            const lines = r.items.map(i =>
+                `<div class="rc-row"><span>${i.quantity}x ${esc(i.product_name)}</span><span>${fmt(i.subtotal)}</span></div>`
+            ).join('');
+
+            return back + `
+                <div class="rc-paper" id="receipt">
+                    <div class="rc-logo">
+                        <div>
+                            <img src="/static/images/bluerich_logo_bw.png" alt="Company logo">
+                        </div>
+                        <div class="rc-names">
+                            <p class="rc-name">BLUERICH</p>
+                            <div class="rc-reg">
+                                <p class="rc-name">FOODS</p><span><p>R</p></span>
+                            </div>
+                            <p class="rc-slogan">everyone can't be wrong at the same time....</p>
+                        </div>
+                    </div>                    
+                    <p class="rc-center">@bluerichfoods</p>
+                    <p class="rc-center">www.bluerichfoods.com</p>
+                    <div class="rc-center">---------------------</div>
+                    <div class="rc-row rc-ul"><span>${dd}</span><span>${tt}</span></div>
+                    <div class="rc-row rc-ul"><span>Sold by: ${esc(r.seller_name)}</span></div>
+                    <div class="rc-row rc-ul"><span>Printed by: ${esc(r.printed_by)}</span></div>
+                    <p class="rc-h">Your Bill</p>
+                    ${lines}
+                    <div class="rc-rule"></div>
+                    <div class="rc-row rc-big"><span>Subtotal</span><span>${N(r.total_amount)}</span></div>
+                    <div class="rc-row rc-big"><span>Total</span><span>${N(r.total_amount)}</span></div>
+                    <div class="rc-row rc-pay"><span>Paid by</span><span>${esc(r.payment_method)}</span></div>
+                    <div class="rc-rule"></div>
+                    <p class="rc-no">Receipt Number ${no}</p>
+                    ${barcode(no)}
+                    <p class="rc-small">No. 1 Aba road</p>
+                    <p class="rc-small">Thank you for your purchase</p>
+                </div>`;
         },
 
         sell() {
             const l = SA().filter(x =>
-                x.date === day() && x.by === s.email
+                x.date === day() && x.byName === s.name
             ).reverse();
 
             const tot = cart.reduce((t, c) => t + c.qty * c.price, 0);
@@ -494,6 +729,7 @@ function app(s) {
                         ])
                     ) +
                     `<p class="grand">Total: ${N(tot)}</p>
+                    <label>Payment method<select id="pay">${['Cash', 'Transfer'].map(m => `<option${m === payMethod ? ' selected' : ''}>${m}</option>`).join('')}</select></label><br>
                     <div class="row">
                         <button class="btn" data-act="checkout"${d}>Complete sale</button>
                         <button class="btn light" data-act="clearCart"${d}>Clear</button>
@@ -502,8 +738,8 @@ function app(s) {
                 panel(
                     'My sales today',
                     tbl(
-                        ['Time', 'Items', 'Total'],
-                        l.map(x => [x.time, list(x), N(x.total)])
+                        ['Time', 'Receipt', 'Payment', 'Total'],
+                        l.map(x => [x.time, x.no, esc(x.pay), N(x.total)])
                     )
                 ) +
                 `</div>`;
@@ -525,8 +761,7 @@ function app(s) {
                             `<label>Product<select name="pid"><option value="">Not a product</option>${opts(PR())}</select></label>` +
                             `<label>What was it for? (if not a product)<input name="item" type="text"></label>` +
                             `<label>Quantity (for a product)<input name="qty" type="number" min="1"></label>` +
-                            inp('amount', 'Amount (₦)', 'number', 'min="1" step="0.01"') +
-                            `<label class="chk"><input name="addstock" type="checkbox"> Also add this quantity to stock</label>`,
+                            inp('amount', 'Amount (₦)', 'number', 'min="1" step="0.01"'),
                             'Save expense'
                         )
                     )
@@ -549,7 +784,14 @@ function app(s) {
 
         verify() {
             const v = db.get('verifs').slice().reverse();
-            const fx = db.get('fixes').slice().reverse();
+            const fx = HIST.filter(h => h.movement_type === 'correction').map(h => ({
+                date: ymd(parseIso(h.date)),
+                name: h.product_name,
+                old: h.old_quantity,
+                nw: h.new_quantity,
+                reason: h.reason || '',
+                byName: h.user_name
+            }));
             const ad = R === 'admin';
 
             return (
@@ -693,7 +935,7 @@ function app(s) {
             let u = self
                 ? U().find(x => x.email === s.email)
                 : U().find(x => String(x.id) === arg) ||
-                  (p ? { id: +arg, name: p.name, email: p.email, role: p.role, shift: 'Morning' } : null);
+                (p ? { id: +arg, name: p.name, email: p.email, role: p.role, shift: 'Morning' } : null);
 
             if (u && other && p) {
                 u = {
@@ -824,7 +1066,7 @@ function app(s) {
                 tbl(
                     ['Name', 'Email', 'Role', 'Shift', 'Status', 'Joined', 'Present today', 'Sales', 'Action'],
                     l.map(u => {
-                        const m = sa.filter(x => x.by === u.email);
+                        const m = sa.filter(x => x.byName === u.name);
 
                         return [
                             esc(u.name),
@@ -927,12 +1169,11 @@ function app(s) {
     };
 
     const prod = id => {
-        const l = PR();
-        const p = l.find(x => x.id === id);
+        const p = PR().find(x => String(x.id) === String(id));
 
         if (!p) throw Error('Choose a product');
 
-        return [l, p];
+        return [PRODS, p];
     };
 
     const markAtt = (email, method) => {
@@ -998,48 +1239,110 @@ function app(s) {
     };
     let cart = [];
 
-    const items = x => x.items || [{
-        name: x.name,
-        qty: x.qty,
-        price: x.qty ? x.total / x.qty : 0,
-        total: x.total
-    }];
+    let payMethod = 'Cash';
+
+    /* Sales records paging (kept in memory) */
+    let salesPage = 1;
+    let pageSize = 10;
+
+    const pager = (total, pages) => {
+        const from = total ? (salesPage - 1) * pageSize + 1 : 0;
+        const to = Math.min(total, salesPage * pageSize);
+
+        let nums = [];
+
+        if (pages <= 7) {
+            nums = Array.from({ length: pages }, (_, i) => i + 1);
+        } else if (salesPage <= 4) {
+            nums = [1, 2, 3, 4, 5, '…', pages];
+        } else if (salesPage >= pages - 3) {
+            nums = [1, '…', pages - 4, pages - 3, pages - 2, pages - 1, pages];
+        } else {
+            nums = [1, '…', salesPage - 1, salesPage, salesPage + 1, '…', pages];
+        }
+
+        const btns = nums.map(n =>
+            n === '…'
+                ? '<span class="pg-gap">…</span>'
+                : `<button class="pg${n === salesPage ? ' on' : ''}" data-act="page" data-id="${n}" aria-label="Page ${n}"${n === salesPage ? ' aria-current="page"' : ''}>${n}</button>`
+        ).join('');
+
+        return `
+            <div class="pager">
+                <p class="muted">Showing ${from}–${to} of ${total}</p>
+                <div class="pg-nav">
+                    <button class="pg" data-act="page" data-id="${salesPage - 1}"${salesPage <= 1 ? ' disabled' : ''} aria-label="Previous page">‹ Prev</button>
+                    ${btns}
+                    <button class="pg" data-act="page" data-id="${salesPage + 1}"${salesPage >= pages ? ' disabled' : ''} aria-label="Next page">Next ›</button>
+                </div>
+                <label class="pg-size">Rows
+                    <select id="psize">${[10, 25, 50].map(n => `<option${n === pageSize ? ' selected' : ''}>${n}</option>`).join('')}</select>
+                </label>
+            </div>`;
+    };
+
+    /* Receipts fetched from Flask (cashier only), memory only */
+    const RC = {};
+
+    const loadReceipt = async id => {
+        const c = RC[id];
+
+        if (c && (c.loading || c.data || Date.now() - c.at < 10000)) return;
+
+        RC[id] = { loading: true };
+
+        try {
+            RC[id] = { data: await api('/api/sales/' + encodeURIComponent(id) + '/receipt') };
+        } catch (e) {
+            RC[id] = { error: e.message, at: Date.now() };
+        }
+
+        if (arg === String(id)) render();
+    };
+
+    /* Decorative bars made from the receipt number (not a scannable code) */
+    const barcode = txt => {
+        let x = 4;
+        let out = '';
+
+        (String(txt) + 'BLUERICH').split('').flatMap(ch => {
+            const c = ch.charCodeAt(0);
+            return [1 + (c & 3), 1 + ((c >> 2) & 3), 1 + ((c >> 4) & 1), 1 + ((c >> 5) & 1)];
+        }).forEach((w, i) => {
+            if (i % 2 === 0) out += `<rect x="${x}" y="0" width="${w}" height="46"/>`;
+            x += w;
+        });
+
+        return `<svg class="rc-bars" viewBox="0 0 ${x + 4} 46" preserveAspectRatio="none" aria-hidden="true">${out}</svg>`;
+    };
 
     const rc = R === 'cashier';
-    const list = x => items(x).map(i =>
-        esc(i.name) + ' ×' + i.qty
-    ).join(', ');
-
 
     const A = {
 
-        addProduct(f) {
-            log('products', {
-                id: uid(),
+        async addProduct(f) {
+            const d = await post('/api/products/add', {
                 name: f.name.trim(),
                 cat: f.cat,
-                price: +f.price,
-                qty: +f.qty
+                price: f.price,
+                quantity: Number(f.qty)
             });
 
-            return 'Product saved';
+            await loadProducts();
+
+            return d.message || 'Product saved';
         },
 
-        adjust(f) {
-            const [l, p] = prod(f.pid);
-
-            log('fixes', {
-                ...by,
-                name: p.name,
-                old: p.qty,
-                nw: +f.qty,
-                reason: f.reason
+        async adjust(f) {
+            const d = await post('/api/products/correct-stock', {
+                product_id: Number(f.pid),
+                new_quantity: Number(f.qty),
+                reason: f.reason.trim()
             });
 
-            p.qty = +f.qty;
-            db.set('products', l);
+            await Promise.all([loadProducts(), loadHistory()]);
 
-            return 'Stock updated and logged';
+            return d.message || 'Stock updated and logged';
         },
 
         addItem(f) {
@@ -1062,35 +1365,6 @@ function app(s) {
             return 'Item added';
         },
 
-        sell(f) {
-            const [l, p] = prod(f.pid);
-            const q = +f.qty;
-
-            if (q < 1 || q > p.qty) {
-                throw Error('Only ' + p.qty + ' in stock');
-            }
-
-            p.qty -= q;
-            db.set('products', l);
-
-            log('sales', {
-                ...by,
-                time: tm(),
-                pid: p.id,
-                name: p.name,
-                qty: q,
-                total: q * p.price
-            });
-
-            if (p.qty <= 5) {
-                ['admin', 'manager'].forEach(r =>
-                    note(r, 'Low stock: ' + p.name + ' (' + p.qty + ' left)')
-                );
-            }
-
-            return 'Sale saved: ' + N(q * p.price);
-        },
-
         expense(f) {
             const amount = +f.amount;
 
@@ -1099,19 +1373,13 @@ function app(s) {
             let rec = { ...by, amount };
 
             if (f.pid) {
-                const [l, p] = prod(f.pid);
+                const [, p] = prod(f.pid);
                 const q = Math.floor(+f.qty);
 
                 if (!(q >= 1)) throw Error('Enter the quantity of this product');
 
                 rec = { ...rec, item: p.name, type: 'Product', pid: p.id, qty: q };
 
-                if (f.addstock) {
-                    p.qty += q;
-                    db.set('products', l);
-                    log('adds', { ...by, pid: p.id, qty: q });
-                    note('admin', s.name + ' recorded ' + q + ' × ' + p.name + ' as an expense (' + N(amount) + ') and added it to stock');
-                }
             } else {
                 const item = (f.item || '').trim();
 
@@ -1122,24 +1390,18 @@ function app(s) {
 
             log('exp', rec);
 
-            return f.pid && f.addstock
-                ? 'Expense saved and stock updated'
-                : 'Expense saved';
+            return 'Expense saved';
         },
 
-        addStock(f) {
-            const [l, p] = prod(f.pid);
-
-            p.qty += +f.qty;
-            db.set('products', l);
-
-            log('adds', {
-                ...by,
-                pid: p.id,
-                qty: +f.qty
+        async addStock(f) {
+            const d = await post('/api/products/add-stock', {
+                product_id: Number(f.pid),
+                quantity: Number(f.qty)
             });
 
-            return 'Stock added';
+            await loadProducts();
+
+            return d.message || 'Stock added';
         },
 
         verify(f) {
@@ -1314,30 +1576,25 @@ function app(s) {
             return 'Excused for ' + n + ' days';
         },
 
-        resolve(b) {
+        async resolve(b) {
             const v = db.get('verifs');
             const x = v.find(i => i.id === b.dataset.id);
             const r = prompt('Reason for the correction?');
 
             if (!r) throw Error('A reason is required');
 
-            const [l, p] = prod(x.pid);
-
-            log('fixes', {
-                ...by,
-                name: p.name,
-                old: p.qty,
-                nw: x.cnt,
+            await post('/api/products/correct-stock', {
+                product_id: Number(x.pid),
+                new_quantity: x.cnt,
                 reason: r
             });
 
-            p.qty = x.cnt;
             x.status = 'Resolved';
-
-            note('manager', 'Stock corrected for ' + p.name);
-
-            db.set('products', l);
             db.set('verifs', v);
+
+            note('manager', 'Stock corrected for ' + x.name);
+
+            await Promise.all([loadProducts(), loadHistory()]);
 
             return 'Stock corrected';
         },
@@ -1400,6 +1657,10 @@ function app(s) {
             db.set('notes', a);
         },
 
+        page(b) {
+            salesPage = Math.max(1, +b.dataset.id || 1);
+        },
+
         rmItem(b) {
             cart.splice(+b.dataset.id, 1);
         },
@@ -1418,70 +1679,28 @@ function app(s) {
             db.set('notes', a);
         },
 
-        checkout() {
+        async checkout() {
             if (!cart.length) {
                 throw Error('Add at least one item');
             }
 
-            const l = PR();
-            const it = [];
-
-            for (const c of cart) {
-                const p = l.find(x => x.id === c.pid);
-
-                if (!p || c.qty > p.qty) {
-                    throw Error('Not enough stock for ' + c.name);
-                }
-            }
-
-            cart.forEach(c => {
-                const p = l.find(x => x.id === c.pid);
-
-                p.qty -= c.qty;
-
-                it.push({
-                    pid: p.id,
-                    name: p.name,
-                    qty: c.qty,
-                    price: p.price,
-                    total: c.qty * p.price
-                });
-
-                if (p.qty <= 5) {
-                    ['admin', 'manager'].forEach(r =>
-                        note(r, 'Low stock: ' + p.name + ' (' + p.qty + ' left)')
-                    );
-                }
+            const d = await post('/api/sales/create', {
+                payment_method: payMethod,
+                items: cart.map(c => ({
+                    product_id: Number(c.pid),
+                    quantity: c.qty
+                }))
             });
-
-            db.set('products', l);
-
-            const total = it.reduce((t, i) => t + i.total, 0);
-            const id = uid();
-            const no = 'R' + String(SA().length + 1).padStart(4, '0');
-
-            log('sales', {
-                ...by,
-                time: tm(),
-                id,
-                no,
-                items: it,
-                total
-            });
-
-            note(
-                'cashier',
-                'New sale ' + no + ' by ' + s.name + ' (' + N(total) + ')',
-                id
-            );
 
             cart = [];
 
+            await Promise.all([loadProducts(), loadSales()].map(p => p.catch(() => { })));
+
             if (R === 'cashier') {
-                location.hash = 'receipt/' + id;
+                location.hash = 'receipt/' + d.sale_id;
             }
 
-            return 'Sale ' + no + ' saved: ' + N(total);
+            return 'Sale R' + String(d.sale_id).padStart(4, '0') + ' saved: ' + N(d.total_amount);
         },
 
         accept(b) {
@@ -1547,7 +1766,6 @@ function app(s) {
 
     setTh(document.documentElement.dataset.theme);
 
-    /* Settings gear (admin only), placed between Profile and the theme button */
     let gearAng = 0;
 
     if (R === 'admin') {
@@ -1568,6 +1786,44 @@ function app(s) {
         $('#theme').before(gear);
     }
 
+
+    const bell = () => {
+        const un = NT().filter(n => !n.read).length;
+        const dt = $('#dot');
+
+        dt.textContent = un > 9 ? '9+' : un;
+        dt.hidden = !un;
+    };
+
+    /* Cashiers: look for new sales by other staff every 20 seconds and notify */
+    const pollSales = async () => {
+        try {
+            await loadSales();
+        } catch (e) {
+            return;
+        }
+
+        const key = 'seen_sale_' + s.id;
+        const max = SALES.reduce((m, x) => Math.max(m, x.id), 0);
+        const seen = db.get(key, null);
+
+        db.set(key, max);
+
+        if (seen === null) return;
+
+        const fresh = SALES.filter(x => x.id > seen && x.byName !== s.name);
+
+        if (!fresh.length) return;
+
+        fresh.forEach(x => note('cashier', 'New sale ' + x.no + ' by ' + x.byName + ' (' + N(x.total) + ')', x.id));
+
+        toast(fresh.length === 1 ? 'New sale to print a receipt for' : fresh.length + ' new sales to print receipts for');
+        bell();
+
+        if (['notifications', 'sales', 'dashboard'].includes(location.hash.slice(1).split('/')[0] || 'dashboard')) {
+            render();
+        }
+    };
 
     function render(anim) {
         const [v0, a0] = location.hash.slice(1).split('/');
@@ -1606,11 +1862,7 @@ function app(s) {
 
         $('#sub').textContent = SUB[v] || '';
 
-        const un = NT().filter(n => !n.read).length;
-        const dt = $('#dot');
-
-        dt.textContent = un > 9 ? '9+' : un;
-        dt.hidden = !un;
+        bell();
 
         $('#title').textContent =
             on === 'accounts' && v === 'profile'
@@ -1623,6 +1875,9 @@ function app(s) {
 
         el.innerHTML = V[v]();
         addEyes(el);
+        addSelects(el);
+
+        if (v === 'receipt' && arg) loadReceipt(arg);
 
         if (v === 'profile' && R === 'admin' && arg && arg !== String(s.id)) {
             loadUserProfile(arg);
@@ -1670,6 +1925,14 @@ function app(s) {
 
 
     document.addEventListener('change', e => {
+        if (e.target.id === 'pay') payMethod = e.target.value;
+
+        if (e.target.id === 'psize') {
+            pageSize = +e.target.value;
+            salesPage = 1;
+            render();
+        }
+
         const m = e.target.dataset.shift;
 
         if (m) {
@@ -1783,6 +2046,11 @@ function app(s) {
     window.addEventListener('hashchange', render);
 
     render(1);
+
+    if (R === 'cashier') {
+        pollSales();
+        setInterval(pollSales, 20000);
+    }
 }
 
 
@@ -1817,6 +2085,7 @@ if (P !== 'signin' && P !== 'signup') {
 
             localStorage.removeItem('bl_users');
             localStorage.removeItem('bl_profiles');
+            ['bl_products', 'bl_sales', 'bl_fixes', 'bl_adds'].forEach(k => localStorage.removeItem(k));
 
             USERS = [user];
 
@@ -1835,7 +2104,17 @@ if (P !== 'signin' && P !== 'signup') {
                 })
                 .catch(() => { });
 
-            Promise.all([loadProfile, loadUsers]).finally(() => app(user));
+            const loads = [loadProfile, loadUsers, loadProducts().catch(() => { })];
+
+            if (['admin', 'manager', 'cashier', 'sales'].includes(user.role)) {
+                loads.push(loadSales().catch(() => { }));
+            }
+
+            if (user.role === 'admin') {
+                loads.push(loadHistory().catch(() => { }));
+            }
+
+            Promise.all(loads).finally(() => app(user));
 
             return;
 

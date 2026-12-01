@@ -37,6 +37,7 @@ class User(db.Model):
     role = db.Column(db.String(20), nullable=False)
     profile = db.relationship("Profile", back_populates="user", uselist=False, cascade="all, delete-orphan")
     stock_movements = db.relationship("StockMovements", back_populates="user")
+    expenses = db.relationship("Expense", back_populates="user")
 
 
 class Profile(db.Model):
@@ -57,6 +58,7 @@ class Products(db.Model):
     quantity = db.Column(db.Integer, nullable=False)
     stock_movements = db.relationship("StockMovements", back_populates="product")
     sale_items = db.relationship("SaleItem", back_populates="product")
+    expenses = db.relationship("Expenses", back_populates="product")
 
 
 class StockMovements(db.Model):
@@ -77,7 +79,7 @@ class StockMovements(db.Model):
 class Sale(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     seller_id = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="SET NULL"), nullable=True)
-    seller_name = db.Column(db.String(100), nullabe=False)
+    seller_name = db.Column(db.String(100), nullable=False)
     total_amount = db.Column(db.Numeric(10, 2), nullable=False)
     payment_method = db.Column(db.String(30), nullable=False)
     date = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
@@ -94,6 +96,21 @@ class SaleItem(db.Model):
     subtotal = db.Column(db.Numeric(10, 2), nullable=False)
     sale = db.relationship("Sale", back_populates="items")
     product = db.relationship("Products", back_populates="sale_items")
+
+
+class Expense(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    product_id = db.Column(db.Integer, db.ForeignKey("products.id", ondelete="SET NULL"), nullable=True)
+    item = db.Column(db.String(200))
+    type = db.Column(db.String(20))
+    amount = db.Column(db.Numeric(10, 2))
+    quantity = db.Column(db.Integer, nullable=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="SET NULL"), nullable=True)
+    user_email = db.Column(db.String(120))
+    user_name = db.Column(db.String(100))
+    date = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    user = db.relationship("User", back_populates="expenses")
+    product = db.relationship("Product", back_populates="expenses")
 
 
 @app.route("/signin")
@@ -679,8 +696,255 @@ def get_products():
         "success": True,
         "products": products_data
     }), 200
-    
 
+
+@app.route("/api/sales/create", methods=["POST"])
+@login_required("sales", "cashier")
+def create_sale():
+    data = request.get_json(silent=True) or {}
+
+    payment_method = data.get("payment_method", "")
+    items = data.get("items", [])
+    if not isinstance(items, list):
+        return jsonify({
+            "success": False,
+            "message": "Items must be a list!"
+        }), 400
+    
+    if not payment_method:
+        return jsonify({
+            "success": False,
+            "message": "Payment method is required!"
+        }), 400
+
+    if not items:
+        return jsonify({
+            "success": False,
+            "message": "A sale must contain at least one item!"
+        }), 400
+
+    if payment_method not in ("Cash", "Transfer"):
+        return jsonify({
+            "success": False,
+            "message": "Payment method unsupported!"
+        }), 400
+
+    validated_items = []
+
+    products = set()
+
+    total_amount = Decimal("0.00")
+    
+    for item in items:
+        if not isinstance(item, dict):
+            return jsonify({
+                "success": False,
+                "message": "Each item must be a dictionary!"
+            }), 400
+
+        if "product_id" not in item or "quantity" not in item:
+            return jsonify({
+                "success": False,
+                "message": "Each item must contain product_id and quantity!" 
+            }), 400
+
+        product_id = item.get("product_id")
+
+        if isinstance(product_id, bool) or not isinstance(product_id, int):
+            return jsonify({
+                "success": False,
+                "message": "Product ID must be a number!"
+            }), 400
+
+        if product_id <= 0:
+            return jsonify({
+                "success": False,
+                "message": "Product ID must be greater than zero!"
+            }), 400
+
+        quantity = item.get("quantity")
+
+        if isinstance(quantity, bool) or not isinstance(quantity, int):
+            return jsonify({
+                "success": False,
+                "message": "Quantity must be a whole number!"
+            }), 400
+
+        if quantity <= 0:
+            return jsonify({
+                "success": False,
+                "message": "Quantity must be greater than zero!"
+            }), 400
+
+        product = db.session.get(Products, product_id)
+        if product is None:
+            return jsonify({
+                "success": False,
+                "message": "Product doesn't exist!"
+            }), 404
+
+        if quantity > product.quantity:
+            return jsonify({
+                "success": False,
+                "message": "Insufficient stock!"
+            }), 400
+
+        if product_id in products:
+            return jsonify({
+                "success": False,
+                "message": "Duplicate products!"
+            }), 400
+        
+        products.add(product_id)
+        
+        validated_items.append({
+            "product": product,
+            "quantity": quantity
+        })
+
+        sub_total = product.price * quantity
+        total_amount += sub_total
+
+    current_user = db.session.get(User, session["user_id"])
+    if current_user is None:
+        return jsonify({
+            "success": False,
+            "message": "Invalid user session!"
+        }), 401
+
+    try:
+        sale_record = Sale(
+            seller_id = current_user.id,
+            seller_name = current_user.name,
+            total_amount = total_amount,
+            payment_method = payment_method
+        )
+    
+        db.session.add(sale_record)
+        db.session.flush()
+    
+        for item in validated_items:
+            product = item["product"]
+            quantity = item["quantity"]
+            subtotal = product.price * quantity
+    
+            sale_item = SaleItem(
+                sale_id = sale_record.id,
+                product_id = product.id,
+                product_name = product.name,
+                unit_price = product.price,
+                quantity = quantity,
+                subtotal = subtotal
+            )
+    
+            db.session.add(sale_item)
+            product.quantity -= quantity
+    
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return jsonify({
+            "success": False,
+            "message": "Oops something went wrong. Please try again!"
+        }), 500
+
+    sale_items_data = []
+
+    for item in validated_items:
+        product = item["product"]
+        quantity = item["quantity"]
+        subtotal = product.price * quantity
+
+        sale_items_data.append({
+            "product_name": product.name,
+            "unit_price": str(product.price),
+            "quantity": quantity,
+            "subtotal": str(subtotal)
+        })
+
+    return jsonify({
+        "success": True,
+        "message": "Sale completed successfully!",
+        "sale_id": sale_record.id,
+        "seller_name": sale_record.seller_name,
+        "total_amount": str(sale_record.total_amount),
+        "payment_method": sale_record.payment_method,
+        "items": sale_items_data,
+        "date": sale_record.date.isoformat()
+    }), 201
+
+
+@app.route("/api/sales", methods=["GET"])
+@login_required("admin", "manager", "cashier", "sales")
+def get_sales():
+    current_user = db.session.get(User, session["user_id"])
+    if current_user is None:
+        return jsonify({
+            "success": False,
+            "message": "Invalid user session!"
+        }), 401
+
+    if current_user.role == "sales":
+        sales = Sale.query.filter_by(seller_id=current_user.id).all()
+    else:
+        sales = Sale.query.all()
+
+    sales_data = []
+
+    for sale in sales:
+        sales_data.append({
+            "sale_id": sale.id,
+            "seller_name": sale.seller_name,
+            "total_amount": str(sale.total_amount),
+            "payment_method": sale.payment_method,
+            "date": sale.date.isoformat()
+        })
+
+    return jsonify({
+        "success": True,
+        "sales": sales_data
+    }), 200
+
+
+@app.route("/api/sales/<int:sale_id>/receipt", methods=["GET"])
+@login_required("cashier")
+def get_receipt(sale_id):
+    sale = db.session.get(Sale, sale_id)
+    current_user = db.session.get(User, session["user_id"])
+
+    if sale is None:
+        return jsonify({
+            "success": False,
+            "message": "Sale doesn't exist!"
+        }), 404
+
+    if current_user is None:
+        return jsonify({
+            "success": False,
+            "message": "Invalid user session!"
+        }), 401
+
+    items_data = []
+
+    for item in sale.items:
+        items_data.append({
+            "product_name": item.product_name,
+            "unit_price": str(item.unit_price),
+            "quantity": item.quantity,
+            "subtotal": str(item.subtotal)
+        })
+
+    return jsonify({
+        "success": True,
+        "sale_id":sale.id,
+        "seller_name": sale.seller_name,
+        "total_amount": str(sale.total_amount),
+        "payment_method": sale.payment_method,
+        "date": sale.date.isoformat(),
+        "items": items_data,
+        "printed_by": current_user.name
+    }), 200
+    
 
 @app.route("/api/logout", methods=["POST"])
 def api_logout():
@@ -948,12 +1212,7 @@ if __name__ == "__main__":
         def enable_foreign_keys(dbapi_connection, connection_record):
             dbapi_connection.execute("PRAGMA foreign_keys=ON")
 
-        with db.engine.connect() as connection:
-            result = connection.exec_driver_sql("PRAGMA foreign_keys")
-            print(f"Foreign Keys: {result.scalar()}")
-
         db.create_all()
-        print(db.inspect(db.engine).get_foreign_keys("product_adjustment"))
 
     app.run(debug=True)
 
