@@ -1,13 +1,16 @@
 import os
 from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, session, send_from_directory
 from flask_sqlalchemy import SQLAlchemy
+from flask_migrate import Migrate
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from functools import wraps
 from uuid import uuid4
-from datetime import datetime, timezone 
-from sqlalchemy import event
+from datetime import datetime, timezone, timedelta, time 
+from zoneinfo import ZoneInfo
+from sqlalchemy import event, UniqueConstraint
 from decimal import Decimal, InvalidOperation
+from apscheduler.schedulers.background import BackgroundScheduler
 
 
 app = Flask(__name__)
@@ -27,6 +30,10 @@ def allowed_image(filename):
 
 
 db = SQLAlchemy(app)
+migrate = Migrate(app, db)
+
+
+scheduler = BackgroundScheduler(timezone=ZoneInfo("Africa/Lagos"))
 
 
 class User(db.Model):
@@ -38,6 +45,10 @@ class User(db.Model):
     profile = db.relationship("Profile", back_populates="user", uselist=False, cascade="all, delete-orphan")
     stock_movements = db.relationship("StockMovements", back_populates="user")
     expenses = db.relationship("Expense", back_populates="user")
+    shifts = db.relationship("Shift", back_populates="user", foreign_keys="Shift.user_id")
+    shift_history = db.relationship("ShiftHistory", back_populates="staff", foreign_keys="ShiftHistory.user_id")
+    attendance = db.relationship("Attendance", back_populates="user", foreign_keys="Attendance.user_id")
+    verified_attendances = db.relationship("Attendance", foreign_keys="Attendance.verified_by")
 
 
 class Profile(db.Model):
@@ -58,7 +69,7 @@ class Products(db.Model):
     quantity = db.Column(db.Integer, nullable=False)
     stock_movements = db.relationship("StockMovements", back_populates="product")
     sale_items = db.relationship("SaleItem", back_populates="product")
-    expenses = db.relationship("Expenses", back_populates="product")
+    expenses = db.relationship("Expense", back_populates="product")
 
 
 class StockMovements(db.Model):
@@ -110,7 +121,145 @@ class Expense(db.Model):
     user_name = db.Column(db.String(100))
     date = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     user = db.relationship("User", back_populates="expenses")
-    product = db.relationship("Product", back_populates="expenses")
+    product = db.relationship("Products", back_populates="expenses")
+
+
+class Shift(db.Model):
+    __table_args__ = (
+        UniqueConstraint("user_id", "shift_date", name="unique_staff_shift_per_day"),
+    )    
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="CASCADE"), nullable=False)
+    shift_date = db.Column(db.Date, nullable=False)
+    shift_type = db.Column(db.String(20), nullable=False)
+    start_time = db.Column(db.Time, nullable=False)
+    end_time = db.Column(db.Time, nullable=False)
+    created_by = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+    user = db.relationship("User", back_populates="shifts", foreign_keys=[user_id])
+    creator = db.relationship("User", foreign_keys=[created_by])
+    attendance = db.relationship("Attendance", back_populates="shift", uselist=False, cascade="all, delete-orphan")
+
+
+class ShiftHistory(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="CASCADE"), nullable=False)
+    previous_shift = db.Column(db.String(20), nullable=False)
+    new_shift = db.Column(db.String(20), nullable=False)
+    changed_by = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=True)
+    change_type = db.Column(db.String(20), nullable=False)
+    changed_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    previous_shift_date = db.Column(db.Date, nullable=False)   
+    new_shift_date = db.Column(db.Date, nullable=False)
+    previous_start_time = db.Column(db.Time, nullable=False)
+    previous_end_time = db.Column(db.Time, nullable=False)
+    new_start_time = db.Column(db.Time, nullable=False)
+    new_end_time = db.Column(db.Time, nullable=False)
+    staff = db.relationship("User", back_populates="shift_history", foreign_keys=[user_id])
+    changer = db.relationship("User", foreign_keys=[changed_by])  
+
+
+class Attendance(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="CASCADE"), nullable=False)
+    shift_id = db.Column(db.Integer, db.ForeignKey("shift.id", ondelete="CASCADE"), nullable=False, unique=True)
+    status = db.Column(db.String(20), nullable=False)
+    method = db.Column(db.String(20), nullable=False)
+    checked_in_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    location_verified = db.Column(db.Boolean, default=False, nullable=False)
+    verified_by = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="SET NULL"), nullable=True)
+    user = db.relationship("User", back_populates="attendance", foreign_keys=[user_id])
+    shift = db.relationship("Shift", back_populates="attendance")
+    verifier = db.relationship("User", foreign_keys=[verified_by])
+
+
+def rotate_weekly_shifts():
+    today = datetime.now(ZoneInfo("Africa/Lagos")).date()
+
+    week_start = today + timedelta(days=1)
+
+    previous_saturday = today - timedelta(days=1)
+
+    staff_shifts = Shift.query.filter_by(shift_date=previous_saturday).all()
+    for saturday_shift in staff_shifts:
+        new_shift_type = "Evening" if saturday_shift.shift_type == "Morning" else "Morning"
+
+        for day_offset in range(7):
+            shift_date = week_start + timedelta(days=day_offset)
+
+            daily_shift = new_shift_type
+
+            if day_offset == 6:
+                daily_shift = "Evening" if new_shift_type == "Morning" else "Morning"
+
+            if day_offset == 6:
+                if daily_shift == "Morning":
+                    start_time = time(7, 0)
+                    end_time = time(20, 0)
+                else:
+                    start_time = time(13, 0)
+                    end_time = time(23, 30)
+            else:
+                if daily_shift == "Morning":
+                    start_time = time(7, 0)
+                    end_time = time(17, 30)
+                else:
+                    start_time = time(17, 30)
+                    end_time = time(23, 0)
+
+            existing_shift = Shift.query.filter_by(user_id=saturday_shift.user_id, shift_date=shift_date).first()
+            if existing_shift:
+                if (existing_shift.shift_type != daily_shift or existing_shift.start_time != start_time or existing_shift.end_time != end_time):
+                    if existing_shift.created_by is not None:
+                        continue
+                    history = ShiftHistory(
+                        user_id=saturday_shift.user_id,
+                        previous_shift=existing_shift.shift_type,
+                        new_shift=daily_shift,
+                        changed_by=None,
+                        change_type="automatic",
+                        previous_shift_date=existing_shift.shift_date,
+                        new_shift_date=shift_date,
+                        previous_start_time=existing_shift.start_time,
+                        previous_end_time=existing_shift.end_time,
+                        new_start_time=start_time,
+                        new_end_time=end_time
+                    )
+            
+                    db.session.add(history)
+            
+                    existing_shift.shift_type = daily_shift
+                    existing_shift.start_time = start_time
+                    existing_shift.end_time = end_time
+            else:
+                new_shift = Shift(
+                    user_id=saturday_shift.user_id,
+                    shift_date=shift_date,
+                    shift_type=daily_shift,
+                    start_time=start_time,
+                    end_time=end_time,
+                    created_by=None
+                )
+            
+                db.session.add(new_shift)
+
+    db.session.commit()
+
+
+def run_shift_rotation():
+    with app.app_context():
+        rotate_weekly_shifts()
+
+scheduler.add_job(
+    func=run_shift_rotation,
+    trigger="cron",
+    day_of_week="sun",
+    hour=0,
+    minute=0,
+    id="weekly_shift_rotation",
+    replace_existing=True
+)
 
 
 @app.route("/signin")
@@ -447,6 +596,102 @@ def add_stock():
     }), 200
 
 
+@app.route("/api/products/staff-add-stock", methods=["POST"])
+@login_required("bakery", "kitchen")
+def staff_add_stock():
+    data = request.get_json(silent=True) or {}
+
+    product_id = data.get("product_id", "")
+    raw_quantity = data.get("quantity", "")
+    if not product_id or raw_quantity == "":
+        return jsonify({
+            "success": False,
+            "message": "Fields cannot be empty!"
+        }), 400
+
+    if isinstance(raw_quantity, bool):
+        return jsonify({
+            "success": False,
+            "message": "Quantity must be a whole number!"
+        }), 400
+
+    if isinstance(raw_quantity, float) and not raw_quantity.is_integer():
+        return jsonify({
+            "success": False,
+            "message": "Quantity must be a whole number!"
+        }), 400
+
+    try:
+        quantity = int(raw_quantity)
+    except (ValueError, TypeError):
+        return jsonify({
+            "success": False,
+            "message": "Quantity must be a whole number!"
+        }), 400
+
+    if quantity <= 0:
+        return jsonify({
+            "success": False,
+            "message": "Quantity must be greater than zero!"
+        }), 400
+
+    product = db.session.get(Products, product_id)
+    if not product:
+        return jsonify({
+            "success": False,
+            "message": "Product not found!"
+        }), 404
+    
+    current_user = db.session.get(User, session["user_id"])
+    if current_user is None:
+        return jsonify({
+            "success": False,
+            "message": "Invalid user session!"
+        }), 401
+
+    if current_user.role == "kitchen" and product.cat != "Kitchen":
+        return jsonify({
+            "success": False,
+            "message": "Invalid product category!"
+        }), 400
+    elif current_user.role == "bakery" and product.cat != "Bakery":
+        return jsonify({
+            "success": False,
+            "message": "Invalid product category!"
+        }), 400
+    else:
+        old_quantity = product.quantity
+        new_quantity = old_quantity + quantity
+        product.quantity = new_quantity
+
+        movement = StockMovements(
+            product_id = product.id,
+            old_quantity = old_quantity,
+            new_quantity = new_quantity,
+            movement_type = "addition",
+            product_name = product.name,
+            user_id = current_user.id,
+            user_name = current_user.name
+        )
+
+        try:
+            db.session.add(movement)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            return jsonify({
+                "success": False,
+                "message": "Oops something went wrong please try again!"
+            }), 500
+
+    return jsonify({
+        "success": True,
+        "message": "Stock added successfully!",
+        "new_quantity": product.quantity
+    }), 200
+
+
+
 @app.route("/api/products/correct-stock", methods=["POST"])
 @login_required("admin")
 def correct_stock():
@@ -689,6 +934,39 @@ def get_products():
             "name": product.name,
             "cat": product.cat,
             "price": str(product.price),
+            "quantity": product.quantity
+        })
+
+    return jsonify({
+        "success": True,
+        "products": products_data
+    }), 200
+
+
+@app.route("/api/products/low-stock", methods=["GET"])
+@login_required("admin", "kitchen", "bakery")
+def get_low_stock():
+    current_user = db.session.get(User, session["user_id"])
+    if current_user is None:
+        return jsonify({
+            "success": False,
+            "message": "User session invalid!"
+        }), 401
+
+    if current_user.role == "kitchen":
+        products = Products.query.filter(Products.quantity<=4, Products.cat=="Kitchen").all()
+    elif current_user.role == "bakery":
+        products = Products.query.filter(Products.quantity<=4, Products.cat=="Bakery").all()
+    else:
+        products = Products.query.filter(Products.quantity<=4).all()
+
+    products_data = []
+
+    for product in products:
+        products_data.append({
+            "id": product.id,
+            "name": product.name,
+            "cat": product.cat,
             "quantity": product.quantity
         })
 
@@ -944,7 +1222,216 @@ def get_receipt(sale_id):
         "items": items_data,
         "printed_by": current_user.name
     }), 200
+
+
+@app.route("/api/expenses/create", methods=["POST"])
+@login_required("cashier")
+def create_expense():
+    data = request.get_json(silent=True) or {}
+
+    raw_amount = data.get("amount")
+    try:
+        amount = Decimal(str(raw_amount))
+    except (ValueError, TypeError, InvalidOperation):
+        return jsonify({
+            "success": False,
+            "message": "Invalid expense amount!"
+        }), 400
+
+    if not amount.is_finite():
+        return jsonify({
+            "success": False,
+            "message": "Invalid expense amount!"
+        }), 400
+
+    if amount <= 0:
+        return jsonify({
+            "success": False,
+            "message": "Amount must be greater than zero!"
+        }), 400
+
+    expense_type = data.get("type")
+    if expense_type not in ("Product", "General"):
+        return jsonify({
+            "success": False,
+            "message": "Invalid expense type!"
+        }), 400
+
+    product_id = data.get("product_id")
+
+    current_user = db.session.get(User, session["user_id"])
+    if current_user is None:
+        return jsonify({
+            "success": False,
+            "message": "Invalid user session!"
+        }), 401
+
+    item = data.get("item")
+    try:
+        if expense_type == "Product":
+            if isinstance(product_id, bool):
+                return jsonify({
+                    "success": False,
+                    "message": "Product Id must be a whole number!"
+                }), 400
+            
+            if isinstance(product_id, float) and not product_id.is_integer():
+                return jsonify({
+                    "success": False,
+                    "message": "Product Id must be a whole number!"
+                }), 400
+            
+            try:
+                product_id = int(product_id)
+            except (ValueError, TypeError):
+                return jsonify({
+                    "success": False,
+                    "message": "Product Id must be a whole number!"
+                }), 400
+        
+            if product_id <= 0:
+                return jsonify({
+                    "success": False,
+                    "message": "Product Id must be greater than zero!"
+                }), 400
+                    
+            product = db.session.get(Products, product_id)
+            if product is None:
+                return jsonify({
+                    "success": False,
+                    "message": "No products found!"
+                }), 404
+            
+            raw_quantity = data.get("qty")
+            if isinstance(raw_quantity, bool):
+                return jsonify({
+                    "success": False,
+                    "message": "Quantity must be a whole number!"
+                }), 400
     
+            if isinstance(raw_quantity, float) and not raw_quantity.is_integer():
+                return jsonify({
+                    "success": False,
+                    "message": "Quantity must be a whole number!"
+                }), 400
+    
+            try:
+                quantity = int(raw_quantity)
+            except (ValueError, TypeError):
+                return jsonify({
+                    "success": False,
+                    "message": "Quantity must be a whole number!"
+                }), 400
+    
+            if quantity <= 0:
+                return jsonify({
+                    "success": False,
+                    "message": "Quantity must be greater than zero!"
+                }), 400
+    
+            if quantity > product.quantity:
+                return jsonify({
+                    "success": False,
+                    "message": "Insufficient stock!"
+                }), 400
+            
+            old_quantity = product.quantity
+            product.quantity -= quantity
+            new_quantity = product.quantity
+    
+            stock_movement = StockMovements(
+                product_id = product.id,
+                old_quantity = old_quantity,
+                new_quantity = new_quantity,
+                reason = "Product expense recorded",
+                movement_type = "expense",
+                product_name = product.name,
+                user_id = current_user.id,
+                user_name = current_user.name
+            )
+    
+            db.session.add(stock_movement)
+    
+            expense = Expense(
+                product_id = product.id,
+                item = product.name,
+                type = "Product",
+                amount = amount,
+                quantity = quantity,
+                user_id = current_user.id,
+                user_email = current_user.email,
+                user_name = current_user.name
+            )
+        else:
+            if not isinstance(item, str):
+                return jsonify({
+                    "success": False,
+                    "message": "Invalid input!"
+                }), 400
+            
+            item = item.strip()
+    
+            if not item:
+                return jsonify({
+                    "success": False,
+                    "message": "Field cannot be empty!"
+                }), 400
+    
+            if len(item) > 200:
+                return jsonify({
+                    "success": False,
+                    "message": "Item too long!"
+                }), 400
+    
+            expense = Expense(
+                product_id = None,
+                item = item,
+                type = "General",
+                amount = amount,
+                quantity = None,
+                user_id = current_user.id,
+                user_email = current_user.email,
+                user_name = current_user.name
+            )
+    
+        db.session.add(expense)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return jsonify({
+            "success": False,
+            "message": "Oops something went wrong. Try again!"
+        }), 500
+
+    return jsonify({
+        "success": True,
+        "message": "Expense recorded successfully!"
+    }), 200
+        
+
+@app.route("/api/expenses", methods=["GET"])
+@login_required("admin", "manager", "cashier", "sales")
+def get_expenses():
+    expenses = Expense.query.order_by(Expense.id.desc()).all()
+    expense_list = []
+
+    for expense in expenses:
+        expense_list.append({
+            "id": expense.id,
+            "item": expense.item,
+            "type": expense.type,
+            "amount": str(expense.amount),
+            "qty": expense.quantity,
+            "date": expense.date.isoformat(),
+            "by": expense.user_name,
+            "user_email": expense.user_email
+        })
+
+    return jsonify({
+        "success": True,
+        "expenses": expense_list
+    }), 200
+
 
 @app.route("/api/logout", methods=["POST"])
 def api_logout():
@@ -952,7 +1439,207 @@ def api_logout():
     return jsonify({
         "success": True,
         "message": "Logged out successfully!"
-    })
+    }), 200
+
+
+@app.route("/api/shifts/assign", methods=["POST"])
+@login_required("admin")
+def assign_shift():
+    data = request.get_json(silent=True) or {}
+
+    user_id = data.get("user_id", "")
+    shift_type = data.get("shift_type", "")
+    week_start = data.get("week_start", "")
+    if not user_id or not shift_type or not week_start:
+        return jsonify({
+            "success": False,
+            "message": "All fields are required!"
+        }), 400
+
+    if shift_type not in ["Morning", "Evening"]:
+        return jsonify({
+            "success": False,
+            "message": "Invalid shift type!"
+        }), 400
+
+    staff = db.session.get(User, user_id)
+    if not staff:
+        return jsonify({
+            "success": False,
+            "message": "Staff not found!"
+        }), 404
+    
+    if staff.role not in ["sales", "cashier", "kitchen"]:
+        return jsonify({
+            "success": False,
+            "message": "This staff member is not eligible for shifts!"
+        }), 400
+    
+    try:
+        week_start = datetime.strptime(week_start, "%Y-%m-%d").date()
+    except (ValueError,  TypeError):
+        return jsonify({
+            "success": False,
+            "message": "Invalid week start date!"
+        }), 400
+
+    if week_start.weekday() != 0:
+        return jsonify({
+            "success": False,
+            "message": "Week must start on Monday!"
+        }), 400
+
+    morning_start = time(7, 0)
+    morning_end = time(17, 30)
+
+    evening_start = time(17, 30)
+    evening_end = time(23, 0)
+
+    sunday_morning_end = time(20, 0)
+    sunday_evening_start = time(13, 0)
+    sunday_evening_end = time(23, 30)
+
+    current_user = db.session.get(User, session["user_id"])
+    if current_user is None:
+        return jsonify({
+            "success": False,
+            "message": "Invalid user session!"
+        }), 401
+
+    today = datetime.now(ZoneInfo("Africa/Lagos")).date()
+
+    if week_start + timedelta(days=6) < today:
+        return jsonify({
+            "success": False,
+            "message": "You cannot assign shifts for a week that has already been ended!"
+        }), 400
+
+    for day_offset in range(7):
+        shift_date = week_start + timedelta(days=day_offset)
+
+        if shift_date < today:
+            continue
+
+        daily_shift = shift_type
+
+        if day_offset == 6:
+            daily_shift = "Evening" if shift_type == "Morning" else "Morning"
+
+        if day_offset == 6:
+            if daily_shift == "Morning":
+                start_time = morning_start
+                end_time = sunday_morning_end
+            else:
+                start_time = sunday_evening_start
+                end_time = sunday_evening_end
+        else:
+            if daily_shift == "Morning":
+                start_time = morning_start
+                end_time = morning_end
+            else:
+                start_time = evening_start
+                end_time = evening_end
+
+        existing_shift = Shift.query.filter_by(user_id=staff.id, shift_date=shift_date).first()
+        if existing_shift:
+            if (existing_shift.shift_type != daily_shift or existing_shift.start_time != start_time or existing_shift.end_time != end_time):
+                history = ShiftHistory(
+                    user_id=staff.id,
+                    previous_shift=existing_shift.shift_type,
+                    new_shift=daily_shift,
+                    changed_by=current_user.id,
+                    change_type="manual",
+                    previous_shift_date=existing_shift.shift_date,
+                    new_shift_date=shift_date,
+                    previous_start_time=existing_shift.start_time,
+                    previous_end_time=existing_shift.end_time,
+                    new_start_time=start_time,
+                    new_end_time=end_time
+                )
+
+                db.session.add(history)
+
+            existing_shift.shift_type = daily_shift
+            existing_shift.start_time = start_time
+            existing_shift.end_time = end_time
+            existing_shift.created_by = current_user.id
+        else:
+            new_shift = Shift(
+                user_id = staff.id,
+                shift_date = shift_date,
+                shift_type = daily_shift,
+                start_time = start_time,
+                end_time = end_time,
+                created_by = current_user.id
+            )
+
+            db.session.add(new_shift)
+
+    db.session.commit()
+    return jsonify({
+        "success": True,
+        "message": f"{staff.name}'s weekly shifts assigned successfuly!",
+        "staff_id": staff.id,
+        "staff_name": staff.name,
+        "shift_type": shift_type,
+        "week_start": week_start.isoformat()
+    }), 200   
+
+
+@app.route("/api/shifts", methods=["GET"])
+@login_required("admin")
+def get_shifts():
+    current_user = db.session.get(User, session["user_id"])
+    if current_user is None:
+        return jsonify({
+            "success": False,
+            "message": "Invalid user session!"
+        }), 401
+
+    week_start = request.args.get("week_start", "")
+
+    today = datetime.now(ZoneInfo("Africa/Lagos")).date()
+    
+    if not week_start:
+        week_start = today - timedelta(days=today.weekday())
+    else:
+        try:
+            week_start = datetime.strptime(week_start, "%Y-%m-%d").date()
+        except (ValueError, TypeError):
+            return jsonify({
+                "success": False,
+                "message": "Invalid week start date!"
+            }), 400
+    
+        if week_start.weekday() != 0:
+            return jsonify({
+                "success": False,
+                "message": "Week must start on Monday!"
+            }), 400
+    
+    week_end = week_start + timedelta(days=6)
+
+    shifts = Shift.query.join(User).filter(Shift.shift_date >= week_start, Shift.shift_date <= week_end).order_by(Shift.shift_date.asc(), User.name.asc()).all()
+    shift_list = []
+
+    for shift in shifts:
+        shift_list.append({
+            "id": shift.id,
+            "user_id": shift.user_id,
+            "staff_name": shift.user.name,
+            "role": shift.user.role,
+            "shift_date": shift.shift_date.isoformat(),
+            "shift_type": shift.shift_type,
+            "start_time": shift.start_time.strftime("%I:%M %p"),
+            "end_time": shift.end_time.strftime("%I:%M %p")
+        })
+
+    return jsonify({
+        "success": True,
+        "week_start": week_start.isoformat(),
+        "week_end": week_end.isoformat(),
+        "shifts": shift_list
+    }), 200
 
 
 @app.route("/signup", methods=["GET"])
