@@ -2,6 +2,7 @@ import os
 from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, session, send_from_directory
 from flask_sqlalchemy import SQLAlchemy
 from flask_migrate import Migrate
+import secrets
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from functools import wraps
@@ -11,6 +12,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import event, UniqueConstraint
 from decimal import Decimal, InvalidOperation
 from apscheduler.schedulers.background import BackgroundScheduler
+from math import radians, sin, cos, sqrt, atan2, isfinite
 
 
 app = Flask(__name__)
@@ -172,6 +174,94 @@ class Attendance(db.Model):
     user = db.relationship("User", back_populates="attendance", foreign_keys=[user_id])
     shift = db.relationship("Shift", back_populates="attendance")
     verifier = db.relationship("User", foreign_keys=[verified_by])
+
+
+class AttendanceCode(db.Model):
+    __table_args__ = (
+        UniqueConstraint("shift_date", "shift_type", name="unique_attendance_code_per_shift"),
+    )
+    id = db.Column(db.Integer, primary_key=True)
+    shift_date = db.Column(db.Date, nullable=False)
+    shift_type = db.Column(db.String(20), nullable=False)
+    code_hash = db.Column(db.String(255), nullable=False)
+    generated_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    expires_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    used_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    revoked = db.Column(db.Boolean, default=False, nullable=False)
+
+
+def generate_attendance_code():
+    code = f"{secrets.randbelow(1000000):06d}"
+    code_hash = generate_password_hash(code)
+    return code, code_hash
+
+def create_attendance_code(shift_date, shift_type):
+    existing_code = AttendanceCode.query.filter_by(shift_date=shift_date, shift_type=shift_type).first()
+    if existing_code:
+        return None
+
+    code, code_hash = generate_attendance_code()
+
+    if shift_date.weekday() == 6:
+        if shift_type == "Morning":
+            end_time = datetime.strptime("20:00", "%H:%M").time()
+        elif shift_type == "Evening":
+            end_time = datetime.strptime("23:30", "%H:%M").time()
+        else:
+            return None
+    else:
+        if shift_type == "Morning":
+            end_time = datetime.strptime("17:30", "%H:%M").time()
+        elif shift_type == "Evening":
+            end_time = datetime.strptime("23:00", "%H:%M").time()
+        else:
+            return None
+
+    expires_at = datetime.combine(shift_date, end_time, tzinfo=ZoneInfo("Africa/Lagos")).astimezone(timezone.utc)
+
+    attendance_code = AttendanceCode(
+        shift_date=shift_date,
+        shift_type=shift_type,
+        code_hash=code_hash,
+        expires_at=expires_at
+    )
+
+    db.session.add(attendance_code)
+    db.session.commit()
+
+    return code
+
+
+def verify_staff_location(latitude, longitude, accuracy):
+    restaurant_lat = 5.1793643
+    restaurant_lon = 7.7132543
+    allowed_radius = 100
+
+    if accuracy > 50:
+        return False, "Your location accuracy is too low. Please try again!"
+
+    latitude = radians(latitude)
+    longitude = radians(longitude)
+    restaurant_lat = radians(restaurant_lat)
+    restaurant_lon = radians(restaurant_lon)
+
+    lat_difference = restaurant_lat - latitude
+    lon_difference = restaurant_lon - longitude
+
+    r = 6371000
+    a = (
+        sin(lat_difference / 2) ** 2
+        + cos(latitude) * cos(restaurant_lat)
+        * sin(lon_difference / 2) ** 2
+    )
+
+    c = 2 * atan2(sqrt(a), sqrt(1 - a))
+
+    distance = r * c
+    if distance > allowed_radius:
+        return False, "You are too far from the restaurant to check in!"
+    
+    return True, "Location Verified!"
 
 
 def rotate_weekly_shifts():
@@ -1854,6 +1944,143 @@ def create_admin():
     return jsonify({
         "success": True,
         "message": "Admin account created successfuly!"
+    }), 201
+
+
+@app.route("/api/attendance/check-in", methods=["POST"])
+@login_required("cashier", "sales", "kitchen")
+def check_in():
+    data = request.get_json(silent=True) or {}
+
+    current_user = db.session.get(User, session["user_id"])
+    if current_user is None:
+        return jsonify({
+            "success": False,
+            "message": "Invalid user session!"
+        }), 401
+
+    if not data or not data.get("code"):
+        return jsonify({
+            "success": False,
+            "message": "Attendance code is required!"
+        }), 400
+
+    submitted_code = str(data["code"]).strip()
+    if len(submitted_code) != 6 or not submitted_code.isdigit():
+        return jsonify({
+            "success": False,
+            "message": "Attendance code must contain exactly six digits!"
+        }), 400
+
+    today = datetime.now(ZoneInfo("Africa/Lagos")).date()
+
+    staff_shift = Shift.query.filter_by(user_id=current_user.id, shift_date=today).first()
+    if staff_shift is None:
+        return jsonify({
+            "success": False,
+            "message": "Your shift assignment couldn't be found. Please contact admin!"
+        }), 404
+
+    attendance_code = AttendanceCode.query.filter_by(shift_date=today, shift_type=staff_shift.shift_type).first()
+    if attendance_code is None:
+        return jsonify({
+            "success": False,
+            "message": "Attendance code has not been generated yet!"
+        }), 404
+
+    now = datetime.now(timezone.utc)
+
+    expires_at = attendance_code.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+    if attendance_code.revoked or now >= expires_at:
+        return jsonify({
+            "success": False,
+            "message": "This attendance code has expired or is no longer valid!"
+        }), 400
+
+    if not check_password_hash(attendance_code.code_hash, submitted_code):
+        return jsonify({
+            "success": False,
+            "message": "Incorrect attendance code"
+        }), 400
+
+    existing_attendance = Attendance.query.filter_by(shift_id=staff_shift.id).first()
+    if existing_attendance:
+        return jsonify({
+            "success": False,
+            "message": "You have already checked in for this shift!"
+        }), 409
+
+    lat = data.get("latitude")
+    lon = data.get("longitude")
+    accuracy = data.get("accuracy")
+    if lat is None or lon is None or accuracy is None:
+        return jsonify({
+            "success": False,
+            "message": "Location information is required!"
+        }), 400
+
+    try:
+        lat = float(lat)
+        lon = float(lon)
+        accuracy = float(accuracy)
+    except (TypeError, ValueError):
+        return jsonify({
+            "success": False,
+            "message": "Invalid location info!"
+        }), 400
+
+    if not all(isfinite(value) for value in (lat, lon, accuracy)):
+        return jsonify({
+            "success": False,
+            "message": "Invalid location info!"
+        }), 400
+    
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return jsonify({
+            "success": False,
+            "message": "Invalid GPS coordinates!"
+        }), 400
+
+    if accuracy < 0:
+        return jsonify({
+                "success": False,
+                "message": "Invalid location accuracy!"
+        }), 400
+    
+    location_verified, location_message = verify_staff_location(lat, lon, accuracy)
+    if not location_verified:
+        return jsonify({
+            "success": False,
+            "message": location_message
+        }), 403    
+    
+    current_time = datetime.now(ZoneInfo("Africa/Lagos"))
+    shift_start = datetime.combine(today, staff_shift.start_time, tzinfo=ZoneInfo("Africa/Lagos"))
+    late_limit = shift_start + timedelta(minutes=20)
+
+    if current_time >= late_limit:
+        status = "Late"
+    else:
+        status = "Present"
+
+    attendance = Attendance(
+        user_id=current_user.id,
+        shift_id=staff_shift.id,
+        status=status,
+        method="code",
+        location_verified=location_verified
+    )
+
+    db.session.add(attendance)
+    db.session.commit()
+
+    return jsonify({
+        "success": True,
+        "message": "Attendance recorded successfully!",
+        "status": status
     }), 201
 
 
