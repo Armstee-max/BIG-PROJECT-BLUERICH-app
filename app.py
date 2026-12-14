@@ -51,6 +51,7 @@ class User(db.Model):
     shift_history = db.relationship("ShiftHistory", back_populates="staff", foreign_keys="ShiftHistory.user_id")
     attendance = db.relationship("Attendance", back_populates="user", foreign_keys="Attendance.user_id")
     verified_attendances = db.relationship("Attendance", foreign_keys="Attendance.verified_by")
+    notifications = db.relationship("Notification", back_populates="user", cascade="all, delete-orphan")
 
 
 class Profile(db.Model):
@@ -190,10 +191,34 @@ class AttendanceCode(db.Model):
     revoked = db.Column(db.Boolean, default=False, nullable=False)
 
 
+class Notification(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="CASCADE"), nullable=False)
+    title = db.Column(db.String(150), nullable=False)
+    message = db.Column(db.String(500), nullable=False)
+    notification_type = db.Column(db.String(50), nullable=False)
+    is_read = db.Column(db.Boolean, default=False, nullable=False)
+    link = db.Column(db.String(255), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    user = db.relationship("User", back_populates="notifications")
+
+
 def generate_attendance_code():
     code = f"{secrets.randbelow(1000000):06d}"
     code_hash = generate_password_hash(code)
     return code, code_hash
+
+def create_notification(user_id, title, message, notification_type, link=None):
+    notification = Notification(
+        user_id=user_id,
+        title=title,
+        message=message,
+        notification_type=notification_type,
+        link=link
+    )
+
+    db.session.add(notification)
+    return notification
 
 def create_attendance_code(shift_date, shift_type):
     existing_code = AttendanceCode.query.filter_by(shift_date=shift_date, shift_type=shift_type).first()
@@ -227,6 +252,16 @@ def create_attendance_code(shift_date, shift_type):
     )
 
     db.session.add(attendance_code)
+
+    admins = User.query.filter_by(role="admin").all()
+    for admin in admins:
+        create_notification(
+            user_id=admin.id,
+            title="Attendance Code Generated",
+            message=f"Attendance code: {code}. This is for the {shift_type} shift on {shift_date}.",
+            notification_type="attendance_code"
+        )
+        
     db.session.commit()
 
     return code
@@ -1180,6 +1215,24 @@ def create_sale():
             "message": "Invalid user session!"
         }), 401
 
+    today_lagos = datetime.now(ZoneInfo("Africa/Lagos")).date()
+
+    seller_shift = Shift.query.filter_by(user_id=current_user.id, shift_date=today_lagos).first()
+    if seller_shift is None:
+        return jsonify({
+            "success": False,
+            "message": "Your shift assignment could not be verified. Please contact an administrator!"
+        }), 403
+
+    attendance = Attendance.query.filter_by(user_id=current_user.id, shift_id=seller_shift.id).first()
+    if attendance is None:
+        return jsonify({
+            "success": False,
+            "message": "You must check in before completing a sale!"
+        }), 403
+
+    cashiers = User.query.join(Shift).filter(User.role == "cashier", Shift.shift_date == today_lagos, Shift.shift_type == seller_shift.shift_type).all()
+
     try:
         sale_record = Sale(
             seller_id = current_user.id,
@@ -1195,6 +1248,7 @@ def create_sale():
             product = item["product"]
             quantity = item["quantity"]
             subtotal = product.price * quantity
+            old_quantity = product.quantity
     
             sale_item = SaleItem(
                 sale_id = sale_record.id,
@@ -1207,6 +1261,33 @@ def create_sale():
     
             db.session.add(sale_item)
             product.quantity -= quantity
+            if old_quantity > 4 and product.quantity <= 4:
+                recipient_role = None
+
+                if product.cat == "Kitchen":
+                    recipient_role = "kitchen"
+                elif product.cat == "Bakery":
+                    recipient_role = "bakery"
+
+                if recipient_role:
+                    recipients = User.query.filter_by(role=recipient_role).all()
+
+                    for recipient in recipients:
+                        create_notification(
+                            user_id=recipient.id,
+                            title="Low Stock Alert",
+                            message=f"{product.name} is running low on stock. Remaining quantity: {product.quantity}.",
+                            notification_type="low_stock",
+                            link="/products"
+                        )
+        for cashier in cashiers:
+            create_notification(
+                user_id=cashier.id,
+                title="Sale Completed",
+                message=f"{current_user.name} completed a sale worth ₦{total_amount}.",
+                notification_type="sale_completed",
+                link="/sales"
+            )
     
         db.session.commit()
     except Exception:
@@ -1604,6 +1685,9 @@ def assign_shift():
             "message": "You cannot assign shifts for a week that has already been ended!"
         }), 400
 
+    shift_was_assigned = False
+    shift_was_changed = False
+
     for day_offset in range(7):
         shift_date = week_start + timedelta(days=day_offset)
 
@@ -1633,6 +1717,8 @@ def assign_shift():
         existing_shift = Shift.query.filter_by(user_id=staff.id, shift_date=shift_date).first()
         if existing_shift:
             if (existing_shift.shift_type != daily_shift or existing_shift.start_time != start_time or existing_shift.end_time != end_time):
+                shift_was_changed = True
+
                 history = ShiftHistory(
                     user_id=staff.id,
                     previous_shift=existing_shift.shift_type,
@@ -1654,6 +1740,8 @@ def assign_shift():
             existing_shift.end_time = end_time
             existing_shift.created_by = current_user.id
         else:
+            shift_was_assigned = True
+
             new_shift = Shift(
                 user_id = staff.id,
                 shift_date = shift_date,
@@ -1664,7 +1752,22 @@ def assign_shift():
             )
 
             db.session.add(new_shift)
-
+    if shift_was_changed:
+        create_notification(
+            user_id=staff.id,
+            title="Shift Changed",
+            message=f"Your shift has been changed to {shift_type} for the week starting {week_start}.",
+            notification_type="shift_changed",
+            link="/attendance"
+        )
+    elif shift_was_assigned:
+        create_notification(
+            user_id=staff.id,
+            title="Shift Assigned",
+            message=f"You have been assigned the {shift_type} shift for the week starting {week_start}.",
+            notification_type="shift_assigned",
+            link="/attendance"
+        )
     db.session.commit()
     return jsonify({
         "success": True,
@@ -2082,6 +2185,100 @@ def check_in():
         "message": "Attendance recorded successfully!",
         "status": status
     }), 201
+
+
+@app.route("/api/notifications", methods=["GET"])
+@login_required()
+def get_notifications():
+    current_user = db.session.get(User, session["user_id"])
+    if current_user is None:
+        return jsonify({
+            "success": False,
+            "message": "Invalid user session!"
+        }), 401
+
+    notifications = Notification.query.filter_by(user_id=current_user.id).order_by(Notification.created_at.desc()).all()
+    unread_count = Notification.query.filter_by(user_id=current_user.id, is_read=False).count()
+
+    return jsonify({
+        "success": True,
+        "unread_count": unread_count,
+        "notifications": [
+            {
+                "id": notification.id,
+                "title": notification.title,
+                "message": notification.message,
+                "notification_type": notification.notification_type,
+                "is_read": notification.is_read,
+                "link": notification.link,
+                "created_at": notification.created_at.isoformat()
+            }
+            for notification in notifications
+        ]
+    }), 200
+
+
+@app.route("/api/notifications/<int:notification_id>/read", methods=["PATCH"])
+@login_required()
+def mark_notification_read(notification_id):
+    current_user = db.session.get(User, session["user_id"])
+    if current_user is None:
+        return jsonify({
+            "success": False,
+            "message": "Invalid user session!"
+        }), 401
+
+    notification = Notification.query.filter_by(id=notification_id, user_id=current_user.id).first()
+    if notification is None:
+        return jsonify({
+            "success": False,
+            "message": "Notification not found!"
+        }), 404
+
+    notification.is_read = True
+    db.session.commit()
+    return jsonify({
+        "success": True,
+        "message": "Notification marked as read!"
+    }), 200
+
+
+@app.route("/api/notifications/read-all", methods=["PATCH"])
+@login_required()
+def mark_all_notifications_read():
+    current_user = db.session.get(User, session["user_id"])
+    if current_user is None:
+        return jsonify({
+            "success": False,
+            "message": "Invalid user session!"
+        }), 401
+
+    Notification.query.filter_by(user_id=current_user.id, is_read=False).update({"is_read": True})
+
+    db.session.commit()
+    return jsonify({
+        "success": True,
+        "message": "All notifications marked as read!"
+    }), 200
+
+
+@app.route("/api/notifications/read", methods=["DELETE"])
+@login_required()
+def delete_read_notifications():
+    current_user = db.session.get(User, session["user_id"])
+    if current_user is None:
+        return jsonify({
+            "success": False,
+            "message": "Invalid user session!"
+        }), 401
+
+    Notification.query.filter_by(user_id=current_user.id, is_read=True).delete(synchronize_session=False)
+
+    db.session.commit()
+    return jsonify({
+        "success": True,
+        "message": "Read notifications deleted successfully!"
+    }), 200
 
 
 @app.route("/admin")
