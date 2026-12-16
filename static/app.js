@@ -320,6 +320,39 @@ const normS = x => {
 const loadProducts = async () => { PRODS = (await api('/api/products')).products.map(normP); };
 const loadSales = async () => { SALES = (await api('/api/sales')).sales.map(normS).sort((a, b) => a.id - b.id); };
 const loadHistory = async () => { HIST = (await api('/api/products/stock-history')).history; };
+
+/* More data that comes from Flask (memory only) */
+let EXP = [];
+let NOTES = [];
+let UNREAD = 0;
+let LOW = [];
+
+const loadUsers = async () => {
+    const d = await api('/api/users');
+    if (Array.isArray(d.users)) USERS = d.users;
+};
+
+const normE = x => ({
+    id: x.id,
+    item: x.item,
+    type: x.type,
+    amount: +x.amount,
+    qty: x.qty,
+    date: /^\d{4}-\d\d-\d\d$/.test(String(x.date)) ? x.date : ymd(parseIso(x.date)),
+    byName: x.by
+});
+
+const loadExpenses = async () => { EXP = (await api('/api/expenses')).expenses.map(normE); };
+
+const loadNotifications = async () => {
+    const d = await api('/api/notifications');
+    NOTES = d.notifications;
+    UNREAD = d.unread_count;
+};
+
+const loadLow = async () => {
+    LOW = (await api('/api/products/low-stock')).products.map(p => ({ id: p.id, name: p.name, cat: p.cat, qty: p.quantity }));
+};
 let MP = {}; /* own profile from Flask (/api/profile), memory only */
 const P = document.body.dataset.page;
 
@@ -402,15 +435,10 @@ function app(s) {
     const R = s.role;
     const PR = () => PRODS;
     const SA = () => SALES;
-    const EX = () => db.get('exp');
-    /* Shift and excused date are not in Flask yet, so they live in memory only (lost on reload). */
-    const XT = {};
-    const setX = (email, o) => { XT[email] = { ...XT[email], ...o }; };
+    const EX = () => EXP;
 
+    /* Accounts come from Flask. Your own phone, address, about and photo come from /api/profile. */
     const U = () => USERS.map(u => ({
-        shift: 'Morning',
-        excusedUntil: '',
-        ...XT[u.email],
         ...(u.email === s.email ? {
             phone: MP.phone,
             address: MP.address,
@@ -420,6 +448,30 @@ function app(s) {
         ...u
     }));
 
+    /* Low stock is 4 or fewer. Admin, kitchen and bakery use the Flask low-stock route. */
+    /* Where a notification link points to, for this role */
+    const linkHash = link => ({
+        '/sales': ['cashier', 'admin', 'manager'].includes(R) ? '#sales' : '',
+        '/products': R === 'kitchen' ? '#stock' : R === 'bakery' ? '#baked' : '',
+        '/attendance': '#attendance'
+    })[link] || '';
+
+    /* Card with the "turn on system notifications" button */
+    const pushCard = () => panel(
+        'Phone & system notifications',
+        PUSH === 'on'
+            ? '<p class="muted">On. You will get alerts on this device even when BLUERICH is closed.</p>'
+            : PUSH === 'blocked'
+                ? '<p class="muted">Blocked in your browser settings. Allow notifications for this site, then reload the page.</p>'
+                : PUSH === 'unsupported'
+                    ? '<p class="muted">This browser or device does not support system notifications. On an iPhone, add BLUERICH to your Home Screen first.</p>'
+                    : '<p class="muted">Get alerts on this device even when BLUERICH is closed.</p><br><button class="btn" data-act="pushon">Turn on notifications</button>'
+    );
+
+    const lowList = () => ['admin', 'kitchen', 'bakery'].includes(R)
+        ? LOW
+        : PR().filter(p => p.qty <= 4);
+
     const mine = R === 'kitchen' ? 'Kitchen' :
         R === 'bakery' ? 'Bakery' : null;
 
@@ -427,26 +479,24 @@ function app(s) {
         PR().filter(p => p.cat === mine) : PR();
 
     const NAV = {
-        admin: ['dashboard', 'products', 'staff', 'sales', 'expenses', 'verify', 'reports', 'accounts', 'newadmin', 'notifications', 'settings', 'profile'],
-        manager: ['dashboard', 'inventory', 'verify', 'sales', 'notifications', 'profile'],
-        sales: ['dashboard', 'sell', 'attendance', 'handover', 'notifications', 'profile'],
-        kitchen: ['dashboard', 'stock', 'attendance', 'handover', 'notifications', 'profile'],
+        admin: ['dashboard', 'products', 'staff', 'sales', 'expenses', 'reports', 'accounts', 'newadmin', 'notifications', 'settings', 'profile'],
+        manager: ['dashboard', 'inventory', 'sales', 'expenses', 'notifications', 'profile'],
+        sales: ['dashboard', 'sell', 'expenses', 'attendance', 'notifications', 'profile'],
+        kitchen: ['dashboard', 'stock', 'attendance', 'notifications', 'profile'],
         bakery: ['dashboard', 'baked', 'notifications', 'profile'],
-        cashier: ['dashboard', 'sell', 'sales', 'expenses', 'attendance', 'handover', 'notifications', 'profile']
+        cashier: ['dashboard', 'sell', 'sales', 'expenses', 'attendance', 'notifications', 'profile']
     };
 
     const LBL = {
         dashboard: 'Dashboard',
         products: 'Products',
-        staff: 'Staff & Shifts',
+        staff: 'Shifts',
         sales: 'Sales Records',
         expenses: 'Expenses',
-        verify: 'Stock Verification',
         reports: 'Reports',
         inventory: 'Inventory',
         attendance: 'Attendance',
         sell: 'Record Sale',
-        handover: 'Handover',
         stock: 'Kitchen Stock',
         baked: 'Baked Products',
         accounts: 'Accounts',
@@ -478,7 +528,7 @@ function app(s) {
         "Today's Sales": 'sales',
         'Orders Today': 'sell',
         'Low Stock': 'alert',
-        'Pending Verification': 'verify',
+        'Expenses Today': 'expenses',
         'My Sales Today': 'sales',
         'My Orders': 'sell',
         'Products': 'products',
@@ -523,15 +573,15 @@ function app(s) {
         dashboard() {
             const sl = SA().filter(x => x.date === day());
             const my = sl.filter(x => x.byName === s.name);
-            const low = own().filter(p => p.qty <= 5);
-            const pend = db.get('verifs').filter(v => v.status === 'Discrepancy').length;
+            const low = lowList();
+            const spent = EX().filter(x => x.date === day()).reduce((t, x) => t + x.amount, 0);
 
             const c = R === 'admin' || R === 'manager'
                 ? [
                     card("Today's Sales", N(sum(sl))),
                     card('Orders Today', sl.length),
                     card('Low Stock', low.length),
-                    card('Pending Verification', pend)
+                    card('Expenses Today', N(spent))
                 ]
                 : R === 'cashier'
                     ? [
@@ -554,7 +604,7 @@ function app(s) {
 
             return `<section class="grid">${c.join('')}</section>` +
                 panel(
-                    'Low stock (5 or fewer)',
+                    'Low stock (4 or fewer)',
                     tbl(
                         ['Product', 'Category', 'In stock'],
                         low.map(p => [esc(p.name), p.cat, p.qty])
@@ -578,6 +628,15 @@ function app(s) {
                 )
             ) +
             panel(
+                'Add stock',
+                form(
+                    'addStock',
+                    sel('pid', 'Product', opts(PR())) +
+                    inp('qty', 'Quantity to add', 'number', 'min="1"'),
+                    'Add stock'
+                )
+            ) +
+            panel(
                 'Correct stock (logged)',
                 form(
                     'adjust',
@@ -588,40 +647,86 @@ function app(s) {
                 )
             ) +
             `</div>` +
-            panel('All products', prodTable(PR())),
+            panel('All products', prodTable(PR())) +
+            panel(
+                'Stock history (latest 25)',
+                tbl(
+                    ['Date', 'Product', 'Change', 'Type', 'Reason', 'By'],
+                    HIST.slice(0, 25).map(h => [
+                        parseIso(h.date).toLocaleString(),
+                        esc(h.product_name),
+                        h.old_quantity + ' → ' + h.new_quantity,
+                        esc(String(h.movement_type || '').replace(/_/g, ' ')),
+                        esc(h.reason || '—'),
+                        esc(h.user_name || '—')
+                    ])
+                )
+            ),
 
         inventory: () => panel('Inventory', prodTable(PR())),
 
         staff() {
-            const at = db.get('att');
+            const c = SHC[shiftWeek];
+            const days = Array.from({ length: 7 }, (_, i) => addDays(shiftWeek, i));
+            const staff = U().filter(u => ['sales', 'cashier', 'kitchen'].includes(u.role));
+            const weekBar = `
+                <div class="wk">
+                    <button class="btn sm light" data-act="wk" data-id="prev">‹ Previous week</button>
+                    <button class="btn sm light" data-act="wk" data-id="now">This week</button>
+                    <button class="btn sm light" data-act="wk" data-id="next">Next week ›</button>
+                    <span class="muted">Week of ${shiftWeek} to ${days[6]}</span>
+                </div>`;
 
-            return panel(
-                'Staff, shifts & attendance',
-                tbl(
-                    ['Name', 'Role', 'Shift', 'Excused until', 'Today', 'Actions'],
-                    U().filter(u => u.role !== 'admin').map(u => {
-                        const sh = ['sales', 'kitchen', 'cashier'].includes(u.role);
-                        const pr = at.some(a => a.email === u.email && a.date === day());
+            let table;
 
-                        return [
-                            esc(u.name),
-                            u.role,
-                            sh
-                                ? `<select data-shift="${u.email}">${['Morning', 'Evening'].map(x =>
-                                    `<option${u.shift === x ? ' selected' : ''}>${x}</option>`
-                                ).join('')}</select>`
-                                : '—',
-                            u.excusedUntil || '—',
-                            pr ? B('done', 'Present') : B('new', 'Absent'),
-                            `<div class="row">
-                                ${pr ? '' : `<button class="btn sm" data-act="mark" data-id="${u.email}">Mark present</button>`}
-                                <input class="days" type="number" min="1" max="30" placeholder="days">
-                                <button class="btn sm light" data-act="excuse" data-id="${u.email}">Excuse</button>
-                            </div>`
-                        ];
-                    })
-                )
-            );
+            if (c && c.data) {
+                const map = {};
+                c.data.shifts.forEach(x => { map[x.user_id + '|' + x.shift_date] = x; });
+
+                table = tbl(
+                    ['Staff', 'Role'].concat(days.map(dayLabel)),
+                    staff.map(u => [esc(u.name), u.role].concat(days.map(d => {
+                        const x = map[u.id + '|' + d];
+
+                        return x
+                            ? B(x.shift_type === 'Morning' ? 'progress' : 'new', x.shift_type) +
+                            `<br><small class="muted">${x.start_time} – ${x.end_time}</small>`
+                            : '—';
+                    })))
+                );
+            } else if (!c || c.loading) {
+                table = '<p class="muted">Loading shifts…</p>';
+            } else {
+                table = `<p class="muted">${esc(c.error)}</p>`;
+            }
+
+            const codes = NOTES.filter(n => n.notification_type === 'attendance_code').slice(0, 6);
+
+            return `<div class="two">` +
+                panel(
+                    'Assign a shift for the week shown below',
+                    `<p class="muted">The chosen shift applies Monday to Saturday. Sunday automatically gets the opposite shift, and every shift swaps again at the start of the next Sunday.</p><br>` +
+                    (staff.length
+                        ? form(
+                            'assignShift',
+                            sel('uid', 'Staff member', staff.map(u => `<option value="${u.id}">${esc(u.name)} (${u.role})</option>`).join('')) +
+                            sel('stype', 'Shift', '<option>Morning</option><option>Evening</option>'),
+                            'Assign shift'
+                        )
+                        : '<p class="muted">No sales, cashier or kitchen staff to assign yet.</p>')
+                ) +
+                panel(
+                    'Attendance codes (share with staff)',
+                    codes.length
+                        ? codes.map(n => `<div class="note"><span class="nd"></span><div><p>${esc(n.message)}</p><small>${parseIso(n.created_at).toLocaleString()}</small></div></div>`).join('')
+                        : '<p class="muted">No attendance codes yet. They show up here and in your notifications before each shift.</p>'
+                ) +
+                `</div>` +
+                panel(
+                    'Shift schedule',
+                    weekBar + table +
+                    `<p class="muted"><br>Weekdays: Morning 7:00 AM – 5:30 PM, Evening 5:30 PM – 11:00 PM. Sundays: Morning 7:00 AM – 8:00 PM, Evening 1:00 PM – 11:30 PM.</p>`
+                );
         },
 
         sales() {
@@ -746,16 +851,13 @@ function app(s) {
         },
 
         expenses() {
-            const l = EX().filter(x =>
-                R === 'admin' || x.by === s.email
-            ).reverse();
-            const rec = ['sales', 'cashier'].includes(R);
+            const rec = R === 'cashier';
 
             return (
                 rec
                     ? panel(
                         'Record expense',
-                        `<p class="muted">Pick a product the admin registered, or leave it on "Not a product" and type what the expense was for.</p><br>` +
+                        `<p class="muted">Pick a product to record it as a product expense (the quantity is taken out of stock), or leave it on "Not a product" and say what the expense was for.</p><br>` +
                         form(
                             'expense',
                             `<label>Product<select name="pid"><option value="">Not a product</option>${opts(PR())}</select></label>` +
@@ -771,80 +873,14 @@ function app(s) {
                     'Expenses',
                     tbl(
                         ['Date', 'Item', 'Type', 'Amount', 'By'],
-                        l.map(x => [
+                        EX().map(x => [
                             x.date,
                             esc(x.item) + (x.qty ? ' ×' + x.qty : ''),
-                            x.type || 'General',
+                            x.type,
                             N(x.amount),
                             esc(x.byName)
                         ])
                     )
-                );
-        },
-
-        verify() {
-            const v = db.get('verifs').slice().reverse();
-            const fx = HIST.filter(h => h.movement_type === 'correction').map(h => ({
-                date: ymd(parseIso(h.date)),
-                name: h.product_name,
-                old: h.old_quantity,
-                nw: h.new_quantity,
-                reason: h.reason || '',
-                byName: h.user_name
-            }));
-            const ad = R === 'admin';
-
-            return (
-                R === 'manager'
-                    ? panel(
-                        'Verify physical count',
-                        form(
-                            'verify',
-                            sel('pid', 'Product', opts(PR())) +
-                            inp('cnt', 'Physical count', 'number', 'min="0"'),
-                            'Submit count'
-                        )
-                    )
-                    : ''
-            ) +
-                panel(
-                    'Verification records',
-                    tbl(
-                        ['Date', 'Product', 'Expected', 'Counted', 'Difference', 'Status', 'By'].concat(ad ? ['Action'] : []),
-                        v.map(x =>
-                            [
-                                x.date,
-                                esc(x.name),
-                                x.exp,
-                                x.cnt,
-                                x.cnt - x.exp,
-                                B(
-                                    x.status === 'Discrepancy' ? 'progress' :
-                                        x.status === 'Resolved' ? 'done' : 'new',
-                                    x.status
-                                ),
-                                esc(x.byName)
-                            ].concat(ad ? [
-                                x.status === 'Discrepancy'
-                                    ? `<button class="btn sm" data-act="resolve" data-id="${x.id}">Correct stock</button>`
-                                    : '—'
-                            ] : [])
-                        )
-                    )
-                ) +
-                (
-                    ad
-                        ? panel(
-                            'Correction history',
-                            tbl(
-                                ['Date', 'Product', 'Old', 'New', 'Reason', 'By'],
-                                fx.map(x => [
-                                    x.date, esc(x.name), x.old, x.nw,
-                                    esc(x.reason), esc(x.byName)
-                                ])
-                            )
-                        )
-                        : ''
                 );
         },
 
@@ -873,56 +909,15 @@ function app(s) {
         },
 
         attendance() {
-            const st = ['sales', 'kitchen', 'cashier'].includes(R);
-            const u = U().find(x => x.email === s.email) || {};
-            const a = db.get('att').filter(x => !st || x.email === s.email).reverse();
-
-            return (
-                st
-                    ? panel(
-                        'Mark attendance',
-                        `<p class="muted">Shift: ${u.shift || '—'}. Your device location is checked. If it fails, ask the admin to mark you present.</p><br><button class="btn" data-act="here">I'm here</button>`
-                    )
-                    : ''
-            ) +
-                panel(
-                    'Attendance records',
-                    tbl(
-                        ['Date', 'Time', 'Staff', 'Method'],
-                        a.map(x => [x.date, x.time, esc(x.name), x.method])
-                    )
-                );
-        },
-
-        handover() {
-            const h = db.get('hand').slice().reverse();
-
             return panel(
-                'Hand over closing stock',
+                'Mark attendance',
+                `<p class="muted">Enter the 6-digit attendance code the admin gives you. Your device location is checked too, so you need to be at the restaurant and allow location access when your browser asks. If the code or location fails, ask the admin for help.</p><br>` +
                 form(
-                    'hand',
-                    sel('pid', 'Product', opts(own())) +
-                    inp('cnt', 'Closing count', 'number', 'min="0"'),
-                    'Submit handover'
+                    'checkin',
+                    `<label>Attendance code<input name="code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></label>`,
+                    'Check in'
                 )
-            ) +
-                panel(
-                    'Handovers',
-                    tbl(
-                        ['Date', 'Product', 'Expected', 'Counted', 'From', 'Status', ''],
-                        h.map(x => [
-                            x.date,
-                            esc(x.name),
-                            x.exp,
-                            x.cnt,
-                            esc(x.byName),
-                            B(x.status === 'Accepted' ? 'done' : 'progress', x.status),
-                            x.status === 'Pending' && x.by !== s.email
-                                ? `<button class="btn sm" data-act="accept" data-id="${x.id}">Accept</button>`
-                                : '—'
-                        ])
-                    )
-                );
+            );
         },
 
         profile() {
@@ -961,9 +956,6 @@ function app(s) {
                 );
             }
 
-            const track = ['sales', 'kitchen', 'cashier'].includes(u.role);
-            const at = db.get('att').filter(a => a.email === u.email).reverse();
-
             const head = `
                 <div class="prof">
                     <div class="avatar">
@@ -974,7 +966,7 @@ function app(s) {
                     </div>
                     <div>
                         <h2>${esc(u.name)}</h2>
-                        <p class="muted">${esc(u.email)} · ${u.role}${track ? ' · ' + u.shift + ' shift' : ''}</p>
+                        <p class="muted">${esc(u.email)} · ${u.role}</p>
                         <br>
                         <div class="row">
                             ${self
@@ -1016,47 +1008,37 @@ function app(s) {
                         );
 
             return panel('Profile', head) +
-                panel(self ? 'My information' : 'Information', info) +
-                (
-                    track
-                        ? panel(
-                            'Attendance record (' + at.length + ' day' + (at.length === 1 ? '' : 's') + ')',
-                            tbl(
-                                ['Date', 'Time', 'Method'],
-                                at.map(x => [x.date, x.time, x.method])
-                            )
-                        )
-                        : ''
-                );
+                panel(self ? 'My information' : 'Information', info);
         },
 
         notifications() {
-            const l = NT().slice().reverse();
+            const target = n => linkHash(n.link);
 
-            return panel(
+            return pushCard() + panel(
                 'All notifications',
-                `<button class="btn sm light" data-act="readall">Mark all as read</button><br><br>` +
+                `<div class="row"><button class="btn sm light" data-act="readall">Mark all as read</button><button class="btn sm danger" data-act="delread">Delete read</button></div><br>` +
                 (
-                    l.length
-                        ? l.map(n => `
-                            <${n.sale ? 'a' : 'div'} class="note${n.read ? '' : ' unread'}"
-                                ${n.sale ? `href="#receipt/${n.sale}" data-act="openread"` : 'data-act="readone"'}
-                                data-id="${n.id}">
+                    NOTES.length
+                        ? NOTES.map(n => {
+                            const t = target(n);
+                            const tag = t ? 'a' : 'div';
+
+                            return `
+                            <${tag} class="note${n.is_read ? '' : ' unread'}" ${t ? `href="${t}"` : ''} data-act="readn" data-id="${n.id}">
                                 <span class="nd"></span>
                                 <div>
-                                    <p>${esc(n.text)}</p>
-                                    <small>${n.date} · ${n.time}</small>
-                                    ${n.sale ? '<br><small class="lnk">View and print receipt →</small>' : ''}
+                                    <p><strong>${esc(n.title)}</strong></p>
+                                    <p>${esc(n.message)}</p>
+                                    <small>${parseIso(n.created_at).toLocaleString()}</small>
                                 </div>
-                            </${n.sale ? 'a' : 'div'}>
-                        `).join('')
+                            </${tag}>`;
+                        }).join('')
                         : '<p class="empty">No notifications yet</p>'
                 )
             );
         },
 
         accounts() {
-            const at = db.get('att');
             const sa = SA();
             const l = U().filter(u => u.email !== s.email);
 
@@ -1064,7 +1046,7 @@ function app(s) {
                 'All accounts',
                 `<label>Search<input data-filter placeholder="Name, email or role"></label><br>` +
                 tbl(
-                    ['Name', 'Email', 'Role', 'Shift', 'Status', 'Joined', 'Present today', 'Sales', 'Action'],
+                    ['Name', 'Email', 'Role', 'Sales', 'Action'],
                     l.map(u => {
                         const m = sa.filter(x => x.byName === u.name);
 
@@ -1072,14 +1054,6 @@ function app(s) {
                             esc(u.name),
                             esc(u.email),
                             u.role,
-                            ['sales', 'kitchen', 'cashier'].includes(u.role) ? u.shift : '—',
-                            u.excusedUntil >= day()
-                                ? B('progress', 'Excused to ' + u.excusedUntil)
-                                : B('done', 'Active'),
-                            u.joined || '—',
-                            at.some(a => a.email === u.email && a.date === day())
-                                ? B('done', 'Yes')
-                                : B('new', 'No'),
                             ['sales', 'cashier'].includes(u.role)
                                 ? m.length + ' · ' + N(sum(m))
                                 : '—',
@@ -1138,29 +1112,6 @@ function app(s) {
     };
 
 
-    const log = (k, o) => db.set(k, [...db.get(k), o]);
-
-    const by = {
-        by: s.email,
-        byName: s.name,
-        date: day()
-    };
-
-    const NT = () => db.get('notes').filter(n =>
-        n.to === R || n.to === s.email
-    );
-
-    const note = (to, t, sale) =>
-        log('notes', {
-            id: uid(),
-            to,
-            text: t,
-            sale,
-            date: day(),
-            time: tm(),
-            read: false
-        });
-
     const SUB = {
         dashboard: "Today's overview",
         notifications: 'Alerts and updates for you',
@@ -1176,43 +1127,43 @@ function app(s) {
         return [PRODS, p];
     };
 
-    const markAtt = (email, method) => {
-        const u = U().find(x => x.email === email);
-
-        if (!u) throw Error('Staff account not found');
-
-        if (u.excusedUntil >= day()) {
-            throw Error('Excused until ' + u.excusedUntil);
-        }
-
-        if (db.get('att').some(a => a.email === email && a.date === day())) {
-            throw Error('Already marked present today');
-        }
-
-        log('att', {
-            email,
-            name: u.name,
-            date: day(),
-            time: tm(),
-            method
-        });
-
-        if (method === 'Admin') {
-            note(email, 'The admin marked you present today');
-        }
-
-        return 'Attendance marked';
-    };
-
-    const pw = async f => {
-        if (await hash(f.password) !== U().find(x =>
-            x.email === s.email
-        )?.pw) {
-            throw Error('Wrong password');
-        }
-    };
-
     let arg = '';
+
+    /* Shift schedule (admin): week always starts on a Monday */
+    const mondayOf = d => {
+        const x = new Date(d);
+        x.setDate(x.getDate() - ((x.getDay() + 6) % 7));
+        return ymd(x);
+    };
+
+    const addDays = (str, n) => {
+        const [y, m, d] = str.split('-').map(Number);
+        return ymd(new Date(y, m - 1, d + n));
+    };
+
+    const dayLabel = str => {
+        const [y, m, d] = str.split('-').map(Number);
+        return new Date(y, m - 1, d).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric' });
+    };
+
+    let shiftWeek = mondayOf(new Date());
+    const SHC = {};
+
+    const loadWeek = async (ws, force) => {
+        const c = SHC[ws];
+
+        if (!force && c && (c.loading || Date.now() - c.at < 20000)) return;
+
+        SHC[ws] = { ...c, loading: true, at: Date.now() };
+
+        try {
+            SHC[ws] = { data: await api('/api/shifts?week_start=' + encodeURIComponent(ws)), at: Date.now() };
+        } catch (e) {
+            SHC[ws] = { error: e.message, at: Date.now() };
+        }
+
+        if (shiftWeek === ws && location.hash.slice(1).split('/')[0] === 'staff') render();
+    };
 
     /* Profiles of other users, fetched by the admin from Flask. Memory only. */
     const VP = {};
@@ -1365,67 +1316,48 @@ function app(s) {
             return 'Item added';
         },
 
-        expense(f) {
-            const amount = +f.amount;
+        async expense(f) {
+            if (!(+f.amount > 0)) throw Error('Enter the amount');
 
-            if (!(amount > 0)) throw Error('Enter the amount');
-
-            let rec = { ...by, amount };
+            const body = { amount: f.amount };
 
             if (f.pid) {
-                const [, p] = prod(f.pid);
                 const q = Math.floor(+f.qty);
 
                 if (!(q >= 1)) throw Error('Enter the quantity of this product');
 
-                rec = { ...rec, item: p.name, type: 'Product', pid: p.id, qty: q };
-
+                Object.assign(body, { type: 'Product', product_id: Number(f.pid), qty: q });
             } else {
                 const item = (f.item || '').trim();
 
                 if (!item) throw Error('Pick a product or say what the expense was for');
 
-                rec = { ...rec, item, type: 'General' };
+                Object.assign(body, { type: 'General', item });
             }
 
-            log('exp', rec);
+            const d = await post('/api/expenses/create', body);
 
-            return 'Expense saved';
+            await Promise.all([loadExpenses(), loadProducts()].map(p => p.catch(() => { })));
+
+            return d.message || 'Expense saved';
         },
 
         async addStock(f) {
-            const d = await post('/api/products/add-stock', {
-                product_id: Number(f.pid),
-                quantity: Number(f.qty)
-            });
+            const d = await post(
+                R === 'admin' ? '/api/products/add-stock' : '/api/products/staff-add-stock',
+                {
+                    product_id: Number(f.pid),
+                    quantity: Number(f.qty)
+                }
+            );
 
-            await loadProducts();
+            await Promise.all([
+                loadProducts(),
+                ['admin', 'kitchen', 'bakery'].includes(R) ? loadLow() : null,
+                R === 'admin' ? loadHistory() : null
+            ].filter(Boolean).map(p => p.catch(() => { })));
 
             return d.message || 'Stock added';
-        },
-
-        verify(f) {
-            const [, p] = prod(f.pid);
-            const c = +f.cnt;
-
-            log('verifs', {
-                ...by,
-                id: uid(),
-                name: p.name,
-                pid: p.id,
-                exp: p.qty,
-                cnt: c,
-                status: c === p.qty ? 'Matched' : 'Discrepancy'
-            });
-
-            if (c !== p.qty) {
-                note('admin', 'Stock discrepancy on ' + p.name +
-                    ': expected ' + p.qty + ', counted ' + c);
-            }
-
-            return c === p.qty
-                ? 'Counts match'
-                : 'Discrepancy reported to admin';
         },
 
         async createAdmin(f) {
@@ -1515,89 +1447,51 @@ function app(s) {
             const me_ = USERS.find(x => x.email === s.email);
             if (me_) me_.name = name;
 
-            s.name = by.byName = name;
+            s.name = name;
 
             return data.message || 'Profile saved';
         },
 
-        hand(f) {
-            const [, p] = prod(f.pid);
+        async checkin(f) {
+            if (!navigator.geolocation) {
+                throw Error('This browser cannot share your location');
+            }
 
-            log('hand', {
-                ...by,
-                id: uid(),
-                name: p.name,
-                exp: p.qty,
-                cnt: +f.cnt,
-                status: 'Pending'
+            const pos = await new Promise((ok, no) => navigator.geolocation.getCurrentPosition(
+                ok,
+                e => no(Error(e.code === 1
+                    ? 'Location permission denied. Allow location access and try again.'
+                    : 'Could not get your location. Try again.')),
+                { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+            ));
+
+            const d = await post('/api/attendance/check-in', {
+                code: f.code.trim(),
+                latitude: pos.coords.latitude,
+                longitude: pos.coords.longitude,
+                accuracy: pos.coords.accuracy
             });
 
-            return 'Handover submitted';
+            return d.status === 'Late'
+                ? 'Checked in, but you were marked late'
+                : 'Checked in on time';
+        },
+
+        async assignShift(f) {
+            const d = await post('/api/shifts/assign', {
+                user_id: Number(f.uid),
+                shift_type: f.stype,
+                week_start: shiftWeek
+            });
+
+            await loadWeek(shiftWeek, true);
+
+            return d.message || 'Shift assigned';
         }
     };
 
 
     const C = {
-
-        mark: b => markAtt(b.dataset.id, 'Admin'),
-
-        here: () => new Promise((ok, no) => {
-            if (!navigator.geolocation) {
-                return no(Error('Location not supported. Ask the admin to mark you present.'));
-            }
-
-            navigator.geolocation.getCurrentPosition(
-                () => {
-                    try {
-                        ok(markAtt(s.email, 'GPS'));
-                    } catch (x) {
-                        no(x);
-                    }
-                },
-                () => no(Error('Location failed. Ask the admin to mark you present.')),
-                { timeout: 8000 }
-            );
-        }),
-
-        excuse(b) {
-            const n = Math.floor(+b.previousElementSibling.value);
-
-            if (!(n >= 1 && n <= 30)) {
-                throw Error('Enter 1 to 30 days');
-            }
-
-            const d = new Date();
-            d.setDate(d.getDate() + n);
-
-            setX(b.dataset.id, { excusedUntil: d.toISOString().slice(0, 10) });
-
-            note(b.dataset.id, 'You have been excused for ' + n + ' days');
-
-            return 'Excused for ' + n + ' days';
-        },
-
-        async resolve(b) {
-            const v = db.get('verifs');
-            const x = v.find(i => i.id === b.dataset.id);
-            const r = prompt('Reason for the correction?');
-
-            if (!r) throw Error('A reason is required');
-
-            await post('/api/products/correct-stock', {
-                product_id: Number(x.pid),
-                new_quantity: x.cnt,
-                reason: r
-            });
-
-            x.status = 'Resolved';
-            db.set('verifs', v);
-
-            note('manager', 'Stock corrected for ' + x.name);
-
-            await Promise.all([loadProducts(), loadHistory()]);
-
-            return 'Stock corrected';
-        },
 
         async delUser(b) {
             const email = b.dataset.id;
@@ -1615,6 +1509,8 @@ function app(s) {
             if (!response.ok || !data.success) {
                 throw Error(data.message || 'Failed to delete account!');
             }
+
+            await loadUsers().catch(() => { });
 
             return data.message;
         },
@@ -1635,26 +1531,45 @@ function app(s) {
             return data.message || 'Photo removed';
         },
 
-        readall() {
-            const a = db.get('notes');
-
-            a.forEach(n => {
-                if (n.to === R || n.to === s.email) {
-                    n.read = true;
-                }
-            });
-
-            db.set('notes', a);
-
-            return 'All marked as read';
+        async pushon() {
+            await enablePushNotifications();
+            await refreshPushState();
         },
 
-        readone(b) {
-            const a = db.get('notes');
-            const n = a.find(i => i.id === b.dataset.id);
+        async readn(b) {
+            const n = NOTES.find(i => String(i.id) === b.dataset.id);
 
-            n.read = !n.read;
-            db.set('notes', a);
+            if (!n || n.is_read) return;
+
+            await api('/api/notifications/' + encodeURIComponent(n.id) + '/read', { method: 'PATCH' });
+
+            n.is_read = true;
+            UNREAD = Math.max(0, UNREAD - 1);
+        },
+
+        async readall() {
+            const d = await api('/api/notifications/read-all', { method: 'PATCH' });
+
+            NOTES.forEach(n => { n.is_read = true; });
+            UNREAD = 0;
+
+            return d.message || 'All marked as read';
+        },
+
+        async delread() {
+            const d = await api('/api/notifications/read', { method: 'DELETE' });
+
+            NOTES = NOTES.filter(n => !n.is_read);
+
+            return d.message || 'Read notifications deleted';
+        },
+
+        wk(b) {
+            const k = b.dataset.id;
+
+            shiftWeek = k === 'prev' ? addDays(shiftWeek, -7)
+                : k === 'next' ? addDays(shiftWeek, 7)
+                    : mondayOf(new Date());
         },
 
         page(b) {
@@ -1671,12 +1586,6 @@ function app(s) {
 
         print() {
             window.print();
-        },
-
-        openread(b) {
-            const a = db.get('notes');
-            a.find(i => i.id === b.dataset.id).read = true;
-            db.set('notes', a);
         },
 
         async checkout() {
@@ -1703,18 +1612,6 @@ function app(s) {
             return 'Sale R' + String(d.sale_id).padStart(4, '0') + ' saved: ' + N(d.total_amount);
         },
 
-        accept(b) {
-            const h = db.get('hand');
-            const x = h.find(i => i.id === b.dataset.id);
-
-            x.status = 'Accepted';
-
-            note(x.by, s.name + ' accepted your handover of ' + x.name);
-
-            db.set('hand', h);
-
-            return 'Handover accepted';
-        }
     };
 
 
@@ -1788,39 +1685,38 @@ function app(s) {
 
 
     const bell = () => {
-        const un = NT().filter(n => !n.read).length;
         const dt = $('#dot');
 
-        dt.textContent = un > 9 ? '9+' : un;
-        dt.hidden = !un;
+        dt.textContent = UNREAD > 9 ? '9+' : UNREAD;
+        dt.hidden = !UNREAD;
     };
 
-    /* Cashiers: look for new sales by other staff every 20 seconds and notify */
-    const pollSales = async () => {
+    /* Every 30 seconds: fetch notifications and refresh the data they are about */
+    const pollNotes = async () => {
+        const known = new Set(NOTES.map(n => n.id));
+
         try {
-            await loadSales();
+            await loadNotifications();
         } catch (e) {
             return;
         }
 
-        const key = 'seen_sale_' + s.id;
-        const max = SALES.reduce((m, x) => Math.max(m, x.id), 0);
-        const seen = db.get(key, null);
+        bell();
 
-        db.set(key, max);
-
-        if (seen === null) return;
-
-        const fresh = SALES.filter(x => x.id > seen && x.byName !== s.name);
+        const fresh = NOTES.filter(n => !known.has(n.id) && !n.is_read);
 
         if (!fresh.length) return;
 
-        fresh.forEach(x => note('cashier', 'New sale ' + x.no + ' by ' + x.byName + ' (' + N(x.total) + ')', x.id));
+        toast(fresh.length === 1 ? fresh[0].title : fresh.length + ' new notifications');
 
-        toast(fresh.length === 1 ? 'New sale to print a receipt for' : fresh.length + ' new sales to print receipts for');
-        bell();
+        const jobs = [loadProducts()];
 
-        if (['notifications', 'sales', 'dashboard'].includes(location.hash.slice(1).split('/')[0] || 'dashboard')) {
+        if (['admin', 'manager', 'cashier', 'sales'].includes(R)) jobs.push(loadSales());
+        if (['admin', 'kitchen', 'bakery'].includes(R)) jobs.push(loadLow());
+
+        await Promise.all(jobs.map(p => p.catch(() => { })));
+
+        if (['notifications', 'sales', 'dashboard', 'inventory'].includes(location.hash.slice(1).split('/')[0] || 'dashboard')) {
             render();
         }
     };
@@ -1879,6 +1775,8 @@ function app(s) {
 
         if (v === 'receipt' && arg) loadReceipt(arg);
 
+        if (v === 'staff') loadWeek(shiftWeek);
+
         if (v === 'profile' && R === 'admin' && arg && arg !== String(s.id)) {
             loadUserProfile(arg);
         }
@@ -1933,15 +1831,6 @@ function app(s) {
             render();
         }
 
-        const m = e.target.dataset.shift;
-
-        if (m) {
-            setX(m, { shift: e.target.value });
-
-            note(m, 'Your shift is now ' + e.target.value);
-
-            toast('Shift updated');
-        }
     });
 
 
@@ -2027,6 +1916,8 @@ function app(s) {
 
     $('#logout').onclick = async () => {
         try {
+            await unsubscribePush();
+
             const response = await fetch('/api/logout', {
                 method: 'POST'
             });
@@ -2047,9 +1938,26 @@ function app(s) {
 
     render(1);
 
-    if (R === 'cashier') {
-        pollSales();
-        setInterval(pollSales, 20000);
+    setInterval(pollNotes, 30000);
+
+    /* System notifications: work out the state, and quietly re-register if already allowed */
+    refreshPushState().then(() => {
+        if (location.hash.slice(1).split('/')[0] === 'notifications') render();
+    });
+
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        subscribeToPush().then(refreshPushState);
+    }
+
+    /* A tapped system notification asks the open page to go to the right place */
+    if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.addEventListener('message', e => {
+            if (e.data && e.data.type === 'open-url') {
+                const h = linkHash(e.data.url);
+
+                if (h) location.hash = h;
+            }
+        });
     }
 }
 
@@ -2083,12 +1991,15 @@ if (P !== 'signin' && P !== 'signup') {
                 return;
             }
 
-            localStorage.removeItem('bl_users');
-            localStorage.removeItem('bl_profiles');
-            ['bl_products', 'bl_sales', 'bl_fixes', 'bl_adds'].forEach(k => localStorage.removeItem(k));
+            /* Remove everything old versions kept in the browser */
+            ['bl_users', 'bl_profiles', 'bl_products', 'bl_sales', 'bl_fixes', 'bl_adds', 'bl_exp', 'bl_att', 'bl_notes', 'bl_hand', 'bl_verifs']
+                .forEach(k => localStorage.removeItem(k));
+
+            Object.keys(localStorage)
+                .filter(k => k.startsWith('bl_seen_sale_'))
+                .forEach(k => localStorage.removeItem(k));
 
             USERS = [user];
-
 
             const loadProfile = fetch('/api/profile')
                 .then(r => (r.ok ? r.json() : null))
@@ -2097,24 +2008,14 @@ if (P !== 'signin' && P !== 'signup') {
                 })
                 .catch(() => { });
 
-            const loadUsers = fetch('/api/users')
-                .then(r => (r.ok ? r.json() : null))
-                .then(d => {
-                    if (d && Array.isArray(d.users)) USERS = d.users;
-                })
-                .catch(() => { });
+            const role = user.role;
+            const loads = [loadProfile, loadProducts(), loadNotifications()];
 
-            const loads = [loadProfile, loadUsers, loadProducts().catch(() => { })];
+            if (role === 'admin') loads.push(loadUsers(), loadHistory());
+            if (['admin', 'manager', 'cashier', 'sales'].includes(role)) loads.push(loadSales(), loadExpenses());
+            if (['admin', 'kitchen', 'bakery'].includes(role)) loads.push(loadLow());
 
-            if (['admin', 'manager', 'cashier', 'sales'].includes(user.role)) {
-                loads.push(loadSales().catch(() => { }));
-            }
-
-            if (user.role === 'admin') {
-                loads.push(loadHistory().catch(() => { }));
-            }
-
-            Promise.all(loads).finally(() => app(user));
+            Promise.all(loads.map(p => Promise.resolve(p).catch(() => { }))).finally(() => app(user));
 
             return;
 
@@ -2122,4 +2023,136 @@ if (P !== 'signin' && P !== 'signup') {
         .catch(() => {
             window.location.href = '/signin';
         });
+}
+
+
+/* ---------------------------------
+   SYSTEM (WEB PUSH) NOTIFICATIONS
+---------------------------------- */
+
+let PUSH = 'checking';
+
+if ("serviceWorker" in navigator) {
+    window.addEventListener("load", async function () {
+        try {
+            const registration = await navigator.serviceWorker.register("/sw.js");
+            console.log("Service Worker registered:", registration);
+        } catch (error) {
+            console.error("Service Worker registration failed:", error);
+        }
+    });
+}
+
+function urlBase64ToUint8Array(base64String) {
+    const padding = "=".repeat((4 - base64String.length % 4) % 4);
+
+    const base64 = (base64String + padding)
+        .replace(/-/g, "+")
+        .replace(/_/g, "/");
+
+    const rawData = window.atob(base64);
+
+    return Uint8Array.from(
+        [...rawData].map(char => char.charCodeAt(0))
+    );
+}
+
+async function subscribeToPush() {
+    try {
+        const registration = await navigator.serviceWorker.ready;
+
+        const response = await fetch("/api/push/public-key");
+
+        const keyData = await response.json();
+
+        if (!response.ok || !keyData.publicKey) {
+            throw new Error("Could not retrieve VAPID public key.");
+        }
+
+        const subscription = await registration.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(keyData.publicKey)
+        });
+
+        const saveResponse = await fetch("/api/push/subscribe", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                subscription: subscription
+            })
+        });
+
+        const result = await saveResponse.json();
+
+        if (!saveResponse.ok) {
+            throw new Error(result.message || "Could not save subscription.");
+        }
+
+        console.log("Push subscription successful!");
+        return true;
+
+    } catch (error) {
+        console.error("Push subscription failed:", error);
+        return false;
+    }
+}
+
+async function enablePushNotifications() {
+    if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
+        toast("Your browser does not support system notifications.");
+        return false;
+    }
+
+    const permission = await Notification.requestPermission();
+
+    if (permission !== "granted") {
+        toast("Notification permission was not granted.");
+        return false;
+    }
+
+    const ok = await subscribeToPush();
+
+    toast(ok
+        ? "System notifications are on."
+        : "Could not turn on system notifications. Try again.");
+
+    return ok;
+}
+
+/* Works out whether this device is subscribed (used by the Notifications page) */
+async function refreshPushState() {
+    if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+        PUSH = "unsupported";
+        return;
+    }
+
+    if (Notification.permission === "denied") {
+        PUSH = "blocked";
+        return;
+    }
+
+    try {
+        const registration = await Promise.race([
+            navigator.serviceWorker.ready,
+            new Promise((_, no) => setTimeout(() => no(Error("no service worker")), 4000))
+        ]);
+
+        const subscription = await registration.pushManager.getSubscription();
+
+        PUSH = subscription && Notification.permission === "granted" ? "on" : "off";
+    } catch (error) {
+        PUSH = "off";
+    }
+}
+
+/* On sign out, drop this device's subscription so the next person on it can subscribe */
+async function unsubscribePush() {
+    try {
+        const registration = await navigator.serviceWorker.getRegistration();
+        const subscription = registration && await registration.pushManager.getSubscription();
+
+        if (subscription) await subscription.unsubscribe();
+    } catch (error) { }
 }

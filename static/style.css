@@ -1486,3 +1486,20 @@ label.chk input {
     color: var(--muted);
     cursor: default
 }
+
+.wk {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 14px
+}
+
+.wk .muted {
+    margin-left: 6px
+}
+
+.table-wrap td small {
+    display: inline-block;
+    margin-top: 2px
+}

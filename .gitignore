@@ -4,3 +4,5 @@ __pycache__/
 .env
 instance/
 uploads/
+vapid_private.pem
+.vscode/

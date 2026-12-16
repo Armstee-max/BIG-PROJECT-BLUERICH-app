@@ -1,4 +1,5 @@
 import os
+import json
 from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, session, send_from_directory
 from flask_sqlalchemy import SQLAlchemy
 from flask_migrate import Migrate
@@ -13,6 +14,8 @@ from sqlalchemy import event, UniqueConstraint
 from decimal import Decimal, InvalidOperation
 from apscheduler.schedulers.background import BackgroundScheduler
 from math import radians, sin, cos, sqrt, atan2, isfinite
+from dotenv import load_dotenv
+from pywebpush import webpush, WebPushException
 
 
 app = Flask(__name__)
@@ -37,6 +40,12 @@ migrate = Migrate(app, db)
 
 scheduler = BackgroundScheduler(timezone=ZoneInfo("Africa/Lagos"))
 
+load_dotenv()
+
+VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY")
+VAPID_PRIVATE_KEY_PATH = os.getenv("VAPID_PRIVATE_KEY_PATH")
+VAPID_CLAIMS_EMAIL = os.getenv("VAPID_CLAIMS_EMAIL")
+
 
 class User(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -52,6 +61,7 @@ class User(db.Model):
     attendance = db.relationship("Attendance", back_populates="user", foreign_keys="Attendance.user_id")
     verified_attendances = db.relationship("Attendance", foreign_keys="Attendance.verified_by")
     notifications = db.relationship("Notification", back_populates="user", cascade="all, delete-orphan")
+    push_subscriptions = db.relationship("PushSubscription", back_populates="user", cascade="all, delete-orphan")
 
 
 class Profile(db.Model):
@@ -203,6 +213,16 @@ class Notification(db.Model):
     user = db.relationship("User", back_populates="notifications")
 
 
+class PushSubscription(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="CASCADE"), nullable=False)
+    endpoint = db.Column(db.Text, nullable=False, unique=True)
+    p256dh = db.Column(db.String(255), nullable=False)
+    auth = db.Column(db.String(255), nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    user = db.relationship("User", back_populates="push_subscriptions")
+
+
 def generate_attendance_code():
     code = f"{secrets.randbelow(1000000):06d}"
     code_hash = generate_password_hash(code)
@@ -219,6 +239,52 @@ def create_notification(user_id, title, message, notification_type, link=None):
 
     db.session.add(notification)
     return notification
+
+
+def send_push_notification(user_id, title, message, link=None, notification_type=None):
+    subscriptions = PushSubscription.query.filter_by(user_id=user_id).all()
+
+    if notification_type == "attendance_code":
+        message = "A new attendance code has been generated. Open BLUERICH to view it."
+
+    payload = {
+        "title": title,
+        "body": message,
+        "url": link or "/"
+    }
+
+    for subscription in subscriptions:
+        try:
+            webpush(
+                subscription_info={
+                    "endpoint": subscription.endpoint,
+                    "keys": {
+                        "p256dh": subscription.p256dh,
+                        "auth": subscription.auth
+                    }
+                },
+                data=json.dumps(payload),
+                vapid_private_key=VAPID_PRIVATE_KEY_PATH,
+                vapid_claims={
+                    "sub": VAPID_CLAIMS_EMAIL
+                }
+            )
+
+        except WebPushException as error:
+            response = error.response
+
+            if response is not None and response.status_code in [404, 410]:
+                db.session.delete(subscription)
+                continue
+
+            app.logger.error(
+                "Push notification failed: %s",
+                error
+            )
+
+        except Exception:
+            app.logger.exception("Unexpected push notification error")
+
 
 def create_attendance_code(shift_date, shift_type):
     existing_code = AttendanceCode.query.filter_by(shift_date=shift_date, shift_type=shift_type).first()
@@ -385,6 +451,13 @@ scheduler.add_job(
     id="weekly_shift_rotation",
     replace_existing=True
 )
+
+
+@app.route("/sw.js")
+def service_worker():
+    response = send_from_directory(app.static_folder, "sw.js")
+    response.headers["Service-Worker-Allowed"] = "/"
+    return response
 
 
 @app.route("/signin")
@@ -644,6 +717,91 @@ def view_user_profile(user_id):
             )     
         }
     })
+
+
+@app.route("/api/push/subscribe", methods=["POST"])
+@login_required()
+def subscribe_push():
+    data = request.get_json(silent=True) or {}
+
+    subscription = data.get("subscription")
+    if not isinstance(subscription, dict):
+        return jsonify({
+            "success": False,
+            "message": "Invalid subscription data!"
+        }), 400
+
+    endpoint = subscription.get("endpoint")
+    keys = subscription.get("keys")
+
+    if not isinstance(endpoint, str) or not endpoint.startswith("https://"):
+        return jsonify({
+            "success": False,
+            "message": "Invalid subscription endpoint!"
+        }), 400
+
+    if not isinstance(keys, dict):
+        return jsonify({
+            "success": False,
+            "message": "INvalid subscription keys!"
+        }), 400
+
+    p256dh = keys.get("p256dh")
+    auth = keys.get("auth")
+
+    if not all(isinstance(value, str) and value for value in [p256dh, auth]):
+        return jsonify({
+            "success": False,
+            "message": "Missing subscription encryption keys!"
+        }), 400
+
+    current_user = db.session.get(User, session["user_id"])
+    if current_user is None:
+        return jsonify({
+            "success": True,
+            "message": "Invalid user session!"
+        }), 401
+
+    existing_subscription = PushSubscription.query.filter_by(endpoint=endpoint).first()
+    if existing_subscription:
+        if existing_subscription.user_id != current_user.id:
+            return jsonify({
+                "success": False,
+                "message": "This subscription is already registered!"
+            }), 409
+
+        existing_subscription.p256dh = p256dh
+        existing_subscription.auth = auth
+    else:
+        new_subscription = PushSubscription(
+            user_id = current_user.id,
+            endpoint = endpoint,
+            p256dh = p256dh,
+            auth = auth
+        )
+        db.session.add(new_subscription)
+
+    db.session.commit()
+    return jsonify({
+        "success": False,
+        "message": "Push subscription successfully saved!"
+    }), 201
+
+
+@app.route("/api/push/public-key", methods=["GET"])
+@login_required()
+def get_push_public_key():
+    if not VAPID_PUBLIC_KEY:
+        return jsonify({
+            "success": False,
+            "message": "Push notifications are not configured."
+        }), 500
+
+    return jsonify({
+        "success": True,
+        "publicKey": VAPID_PUBLIC_KEY
+    })
+
 
 @app.route("/api/products/add-stock", methods=["POST"])
 @login_required("admin")
